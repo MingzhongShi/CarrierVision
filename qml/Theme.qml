@@ -84,6 +84,16 @@ QtObject {
     readonly property color dangerSoft: isDark ? "#331215" : "#fee2e2"
     readonly property color dangerBorder: isDark ? Qt.rgba(0.95, 0.43, 0.43, 0.40) : Qt.rgba(0.73, 0.11, 0.11, 0.30)
 
+    // 偏差矩阵单元格底色（红 / 黄 / 蓝）与其上的文字。现场要求偏差文字统一为黑色、只改底色，
+    // 因此两种主题都用浅色实底，保证黑字可读。
+    readonly property color deviationRedFill: isDark ? "#f8a5a5" : "#fca5a5"
+    readonly property color deviationYellowFill: isDark ? "#fcd96b" : "#fde68a"
+    readonly property color deviationBlueFill: isDark ? "#93c5fd" : "#93c5fd"
+    readonly property color deviationFillBorder: Qt.rgba(0.0, 0.0, 0.0, 0.18)
+    readonly property color deviationText: "#000000"
+    // 未着色单元格：亮色为黑色；暗色底上黑字不可读，取主文本色
+    readonly property color deviationPlainText: isDark ? text : "#000000"
+
     // 轮类别色：只用于区分驱动轮与走行轮（分组标记、图例、三维标签），不表达状态
     readonly property color driveWheel: isDark ? "#79beff" : "#1d6fc4"
     readonly property color driveWheelSoft: isDark ? Qt.rgba(0.47, 0.75, 1.0, 0.12) : "#e8f1fb"

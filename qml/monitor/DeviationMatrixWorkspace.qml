@@ -18,9 +18,14 @@ Item {
     property int hoveredWheel: -1
     property int requestId: -1
 
-    // 偏差 >= warnThreshold 绿色；dangerThreshold <= 偏差 < warnThreshold 黄色；偏差 < dangerThreshold 红色
-    property real warnThreshold: -10
-    property real dangerThreshold: -20
+    // 偏差 > redThreshold 红色底；偏差 < blueThreshold 蓝色底；blueThreshold <= 偏差 < yellowThreshold 黄色底；
+    // 其余不着色。偏差文字统一为黑色，只改底色。规则在 C++（SettingsStore::deviationLevel）中实现并有单元测试。
+    readonly property real defaultRedThreshold: 10
+    readonly property real defaultYellowThreshold: -10
+    readonly property real defaultBlueThreshold: -20
+    property real redThreshold: defaultRedThreshold
+    property real yellowThreshold: defaultYellowThreshold
+    property real blueThreshold: defaultBlueThreshold
 
     readonly property var wheelRows: {
         var rows = []
@@ -32,8 +37,9 @@ Item {
     }
 
     readonly property int recordedCount: Object.keys(deviationByCell).length
-    readonly property int warnCount: countLevel("warn")
-    readonly property int dangerCount: countLevel("danger")
+    readonly property int redCount: countLevel("red")
+    readonly property int yellowCount: countLevel("yellow")
+    readonly property int blueCount: countLevel("blue")
 
     function cellKey(rack, wheel) {
         return rack + ":" + wheel
@@ -43,16 +49,22 @@ Item {
         return cell !== undefined && cell !== null && cell.deviation !== undefined && cell.deviation !== null
     }
 
-    // ok / warn / danger / none
+    // red / yellow / blue / normal / none
     function levelOf(cell) {
         if (!hasDeviation(cell))
             return "none"
-        var v = Number(cell.deviation)
-        if (v >= warnThreshold)
-            return "ok"
-        if (v >= dangerThreshold)
-            return "warn"
-        return "danger"
+        return appController.deviationLevel(Number(cell.deviation), redThreshold, yellowThreshold, blueThreshold)
+    }
+
+    function fillOf(level) {
+        return level === "red" ? Theme.deviationRedFill
+             : level === "yellow" ? Theme.deviationYellowFill
+             : level === "blue" ? Theme.deviationBlueFill
+             : "transparent"
+    }
+
+    function isFilled(level) {
+        return level === "red" || level === "yellow" || level === "blue"
     }
 
     function countLevel(level) {
@@ -87,10 +99,12 @@ Item {
         if (!appController || !appController.deviationThresholds)
             return
         var t = appController.deviationThresholds()
-        warnThreshold = Number(t.warn)
-        dangerThreshold = Number(t.danger)
-        warnField.text = formatThreshold(warnThreshold)
-        dangerField.text = formatThreshold(dangerThreshold)
+        redThreshold = Number(t.red)
+        yellowThreshold = Number(t.yellow)
+        blueThreshold = Number(t.blue)
+        redField.text = formatThreshold(redThreshold)
+        yellowField.text = formatThreshold(yellowThreshold)
+        blueField.text = formatThreshold(blueThreshold)
     }
 
     function formatThreshold(value) {
@@ -98,17 +112,26 @@ Item {
     }
 
     function saveThresholds() {
-        var warn = Number(warnField.text.trim())
-        var danger = Number(dangerField.text.trim())
-        if (warnField.text.trim() === "" || dangerField.text.trim() === "" || !isFinite(warn) || !isFinite(danger)) {
-            toast.show(false, "请输入有效的阈值")
+        var fields = [redField, yellowField, blueField]
+        for (var i = 0; i < fields.length; ++i) {
+            var text = fields[i].text.trim()
+            if (text === "" || !isFinite(Number(text))) {
+                toast.show(false, "请输入有效的阈值")
+                return
+            }
+        }
+        var red = Number(redField.text.trim())
+        var yellow = Number(yellowField.text.trim())
+        var blue = Number(blueField.text.trim())
+        if (red <= 0) {
+            toast.show(false, "红色阈值必须为正数")
             return
         }
-        if (danger >= warn) {
-            toast.show(false, "红色阈值必须小于黄色阈值")
+        if (!(blue < yellow && yellow < red)) {
+            toast.show(false, "阈值需满足：蓝色 < 黄色 < 红色")
             return
         }
-        if (!appController.setDeviationThresholds(warn, danger)) {
+        if (!appController.setDeviationThresholds(red, yellow, blue)) {
             toast.show(false, "阈值保存失败，请查看日志")
             return
         }
@@ -252,19 +275,19 @@ Item {
                     spacing: 14
 
                     LegendItem {
-                        swatch: Theme.okSoft
-                        swatchBorder: Theme.okBorder
-                        text: root.formatThreshold(root.warnThreshold) + " 及以上"
+                        swatch: Theme.deviationRedFill
+                        swatchBorder: Theme.deviationFillBorder
+                        text: "高于 " + root.formatThreshold(root.redThreshold)
                     }
                     LegendItem {
-                        swatch: Theme.warnSoft
-                        swatchBorder: Theme.warnBorder
-                        text: root.formatThreshold(root.dangerThreshold) + " ~ " + root.formatThreshold(root.warnThreshold)
+                        swatch: Theme.deviationYellowFill
+                        swatchBorder: Theme.deviationFillBorder
+                        text: root.formatThreshold(root.blueThreshold) + " ~ " + root.formatThreshold(root.yellowThreshold)
                     }
                     LegendItem {
-                        swatch: Theme.dangerSoft
-                        swatchBorder: Theme.dangerBorder
-                        text: "低于 " + root.formatThreshold(root.dangerThreshold)
+                        swatch: Theme.deviationBlueFill
+                        swatchBorder: Theme.deviationFillBorder
+                        text: "低于 " + root.formatThreshold(root.blueThreshold)
                     }
                     LegendItem {
                         swatch: "transparent"
@@ -276,7 +299,7 @@ Item {
                 Item { Layout.fillWidth: true }
 
                 Label {
-                    text: "黄 " + root.warnCount + " · 红 " + root.dangerCount + " · 已检 " + root.recordedCount + " / " + (root.rackCount * root.driveWheelCount)
+                    text: "红 " + root.redCount + " · 黄 " + root.yellowCount + " · 蓝 " + root.blueCount + " · 已检 " + root.recordedCount + " / " + (root.rackCount * root.driveWheelCount)
                     color: Theme.textSoft
                     font.family: Theme.fontSans
                     font.features: Theme.fontFeaturesTabular
@@ -316,13 +339,23 @@ Item {
                     font.weight: Theme.fontMedium
                 }
                 Label {
-                    text: "偏差低于"
+                    text: "偏差高于"
                     color: Theme.textSoft
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontCaption
                 }
                 ThresholdField {
-                    id: warnField
+                    id: redField
+                    Accessible.name: "红色阈值"
+                }
+                Label {
+                    text: "为红色，低于"
+                    color: Theme.textSoft
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontCaption
+                }
+                ThresholdField {
+                    id: yellowField
                     Accessible.name: "黄色阈值"
                 }
                 Label {
@@ -332,11 +365,11 @@ Item {
                     font.pixelSize: Theme.fontCaption
                 }
                 ThresholdField {
-                    id: dangerField
-                    Accessible.name: "红色阈值"
+                    id: blueField
+                    Accessible.name: "蓝色阈值"
                 }
                 Label {
-                    text: "为红色"
+                    text: "为蓝色"
                     color: Theme.textSoft
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontCaption
@@ -353,8 +386,9 @@ Item {
                     variant: "secondary"
                     Layout.preferredHeight: 30
                     onClicked: {
-                        warnField.text = "-10"
-                        dangerField.text = "-20"
+                        redField.text = root.formatThreshold(root.defaultRedThreshold)
+                        yellowField.text = root.formatThreshold(root.defaultYellowThreshold)
+                        blueField.text = root.formatThreshold(root.defaultBlueThreshold)
                         root.saveThresholds()
                     }
                 }
@@ -505,9 +539,8 @@ Item {
 
                                             width: tableContainer.colWidth
                                             height: parent.height
-                                            color: level === "ok" ? Theme.okSoft
-                                                 : level === "warn" ? Theme.warnSoft
-                                                 : level === "danger" ? Theme.dangerSoft
+                                            readonly property bool filled: root.isFilled(level)
+                                            color: filled ? root.fillOf(level)
                                                  : (isCrosshair ? Theme.surfaceAlt : "transparent")
                                             border.color: isHovered ? Theme.text : (isCrosshair ? Theme.borderStrong : Theme.borderMuted)
                                             border.width: isHovered ? 2 : 1
@@ -521,13 +554,11 @@ Item {
                                                 text: root.hasDeviation(cell.cellState)
                                                       ? root.formatNumber(cell.cellState.deviation, 1)
                                                       : (cell.cellState ? "—" : "")
-                                                color: cell.level === "ok" ? Theme.ok
-                                                     : cell.level === "warn" ? Theme.warn
-                                                     : cell.level === "danger" ? Theme.danger
-                                                     : Theme.muted
+                                                // 偏差文字统一为黑色，只用底色区分等级
+                                                color: cell.filled ? Theme.deviationText : Theme.deviationPlainText
                                                 font.family: Theme.fontSans
                                                 font.features: Theme.fontFeaturesTabular
-                                                font.weight: cell.level === "ok" || cell.level === "none" ? Theme.fontRegular : Theme.fontMedium
+                                                font.weight: cell.filled ? Theme.fontMedium : Theme.fontRegular
                                                 font.pixelSize: tableContainer.valueFontSize
                                             }
 

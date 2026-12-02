@@ -55,17 +55,22 @@ QStringList normalizeAlertHandlers(const QStringList &names);
 QStringList loadAlertHandlers(QSqlDatabase &db);
 bool saveAlertHandlers(QSqlDatabase &db, const QStringList &names);
 
-// 偏差矩阵的显示阈值（mm）：偏差 >= warn 为绿色，danger <= 偏差 < warn 为黄色，偏差 < danger 为红色。
-// 只影响偏差矩阵页的着色，不参与 OK/NG 判定。保存在 system_config（deviation/warnThreshold、deviation/dangerThreshold）。
+// 偏差矩阵的显示阈值（mm），只影响偏差矩阵页的底色，不参与 OK/NG 判定；文字统一为黑色。
+// 偏差 > red 为红色底；偏差 < blue 为蓝色底；blue <= 偏差 < yellow 为黄色底；其余不着色。
+// 保存在 system_config：deviation/redThreshold（新增）、deviation/warnThreshold（黄色，沿用旧键）、
+// deviation/dangerThreshold（蓝色，沿用旧版"红色"键，"低于该值"的含义不变）。
 struct DeviationThresholds {
-    double warn = -10.0;
-    double danger = -20.0;
+    double red = 10.0;
+    double yellow = -10.0;
+    double blue = -20.0;
 };
 constexpr double kDeviationThresholdLimit = 1000.0;
-// 两个值都有限、在 ±kDeviationThresholdLimit 内且 danger < warn 时有效
-bool validDeviationThresholds(double warn, double danger);
-// 库中缺失或无效时返回默认值（-10 / -20）
+// 三个值都有限、在 ±kDeviationThresholdLimit 内，red 为正，且 blue < yellow < red 时有效
+bool validDeviationThresholds(double red, double yellow, double blue);
+// 库中无效时返回默认值（10 / -10 / -20）；缺失的键取默认值（旧库只有黄/红两个键时红色上限取 10）
 DeviationThresholds loadDeviationThresholds(QSqlDatabase &db);
-bool saveDeviationThresholds(QSqlDatabase &db, double warn, double danger);
+bool saveDeviationThresholds(QSqlDatabase &db, double red, double yellow, double blue);
+// 单元格着色等级："red" / "yellow" / "blue" / "normal"（不着色）；非有限值返回 "none"
+QString deviationLevel(double deviation, const DeviationThresholds &thresholds);
 
 } // namespace SettingsStore

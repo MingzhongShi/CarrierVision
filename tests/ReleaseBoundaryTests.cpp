@@ -22,6 +22,7 @@
 #include "app/ThumbnailCache.h"
 #include "common/ImageExport.h"
 #include "common/LogExport.h"
+#include "common/AlertCsvLog.h"
 #include "common/ZipWriter.h"
 #include <QXmlStreamReader>
 #include <QtEndian>
@@ -42,6 +43,79 @@ class ReleaseBoundaryTests : public QObject {
         QImage image(8,8,QImage::Format_RGB32); image.fill(color); return image.save(path,"PNG");
     }
 private slots:
+    // 报警处理记录 CSV：新建时写 BOM 和表头，之后只追加；每个轮位事件一行，标记落在对应轮位列
+    void alertCsvLogAppendsRowsWithHeaderOnce()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("sub/") + AlertCsvLog::fileName());
+
+        const QStringList header = AlertCsvLog::header();
+        QCOMPARE(header.size(), 21);
+        QCOMPARE(header.first(), QStringLiteral("时间"));
+        QCOMPARE(header.at(1), QStringLiteral("CARRIER ID"));
+        QCOMPARE(header.at(2), QStringLiteral("驱动轮1"));
+        QCOMPARE(header.at(9), QStringLiteral("驱动轮8"));
+        QCOMPARE(header.at(10), QStringLiteral("走行轮1"));
+        QCOMPARE(header.at(17), QStringLiteral("走行轮8"));
+        QCOMPARE(header.mid(18), (QStringList{QStringLiteral("操作"), QStringLiteral("处理人"), QStringLiteral("备注")}));
+
+        const QDateTime time(QDate(2026, 12, 2), QTime(10, 30, 5));
+        // 驱动轮3（轮位 11）已处理，并登记走行轮2（轮位 2）、驱动轮8（轮位 16）未检出
+        const QStringList handled = AlertCsvLog::makeRow(time, 12, 11, AlertCsvLog::Mark::Handled,
+                                                         QStringLiteral("张三"), QStringLiteral("备注,含逗号"));
+        QCOMPARE(handled.size(), 21);
+        QCOMPARE(handled.at(0), QStringLiteral("2026-12-02 10:30:05"));
+        QCOMPARE(handled.at(1), QStringLiteral("12"));
+        QCOMPARE(handled.at(4), QStringLiteral("×"));
+        QCOMPARE(handled.at(18), QStringLiteral("已处理"));
+        QCOMPARE(handled.at(19), QStringLiteral("张三"));
+        int marks = 0;
+        for (int i = 2; i < 18; ++i) marks += handled.at(i).isEmpty() ? 0 : 1;
+        QCOMPARE(marks, 1);
+        const QStringList walk = AlertCsvLog::makeRow(time, 12, 2, AlertCsvLog::Mark::Missed, QStringLiteral("张三"), QString());
+        QCOMPARE(walk.at(11), QStringLiteral("○"));
+        QCOMPARE(walk.at(18), QStringLiteral("未检出"));
+        const QStringList drive8 = AlertCsvLog::makeRow(time, 12, 16, AlertCsvLog::Mark::Missed, QStringLiteral("张三"), QString());
+        QCOMPARE(drive8.at(9), QStringLiteral("○"));
+        const QStringList falseAlarm = AlertCsvLog::makeRow(time, 7, 1, AlertCsvLog::Mark::FalseAlarm, QStringLiteral("=李四"), QString());
+        QCOMPARE(falseAlarm.at(10), QStringLiteral("☆"));
+        QCOMPARE(falseAlarm.at(18), QStringLiteral("误报"));
+
+        QString error;
+        QVERIFY2(AlertCsvLog::appendRows(path, {handled, walk, drive8}, error), qPrintable(error));
+        QVERIFY2(AlertCsvLog::appendRows(path, {falseAlarm}, error), qPrintable(error));
+
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray data = file.readAll();
+        file.close();
+        QVERIFY(data.startsWith("\xEF\xBB\xBF"));
+        QCOMPARE(data.count("\xEF\xBB\xBF"), qsizetype(1));
+        const QStringList lines = QString::fromUtf8(data.mid(3)).split(QStringLiteral("\r\n"), Qt::SkipEmptyParts);
+        QCOMPARE(lines.size(), 5);
+        QCOMPARE(lines.at(0), header.join(u','));
+        QVERIFY(lines.at(1).contains(QStringLiteral(",×,")));
+        QVERIFY(lines.at(1).endsWith(QStringLiteral("\"备注,含逗号\"")));
+        QVERIFY(lines.at(2).contains(QStringLiteral(",未检出,")));
+        QVERIFY(lines.at(3).contains(QStringLiteral(",○,,,,,,,,,未检出,")));
+        // 处理人以 = 开头时防公式注入
+        QVERIFY(lines.at(4).contains(QStringLiteral(",误报,'=李四,")));
+
+        // 已有文件不会被覆盖：再次追加后前面的内容保持不变
+        QVERIFY2(AlertCsvLog::appendRows(path, {walk}, error), qPrintable(error));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray again = file.readAll();
+        file.close();
+        QVERIFY(again.startsWith(data));
+        QCOMPARE(again.count("\xEF\xBB\xBF"), qsizetype(1));
+
+        // 路径为空（取不到桌面）时报错而不是崩溃
+        QVERIFY(!AlertCsvLog::appendRows(QString(), {walk}, error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(AlertCsvLog::defaultPath().isEmpty() || AlertCsvLog::defaultPath().endsWith(AlertCsvLog::fileName()));
+    }
+
     // 放大窗口“另存为”：同格式按字节复制，异格式转码，拒绝覆盖原图与无效输入
     void imageExportCopiesOrTranscodesWithoutTouchingSource()
     {
