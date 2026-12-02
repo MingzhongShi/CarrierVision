@@ -824,6 +824,23 @@ private slots:
         QSqlDatabase::removeDatabase(connectionName);
     }
 
+    // 偏差矩阵底色：> 红色阈值为红；< 蓝色阈值为蓝（优先于黄）；< 黄色阈值为黄；其余不着色；边界值不着色
+    void deviationLevelColoursByThresholds()
+    {
+        const SettingsStore::DeviationThresholds t{10.0, -10.0, -20.0};
+        QCOMPARE(SettingsStore::deviationLevel(10.01, t), QStringLiteral("red"));
+        QCOMPARE(SettingsStore::deviationLevel(25.0, t), QStringLiteral("red"));
+        QCOMPARE(SettingsStore::deviationLevel(10.0, t), QStringLiteral("normal"));
+        QCOMPARE(SettingsStore::deviationLevel(0.0, t), QStringLiteral("normal"));
+        QCOMPARE(SettingsStore::deviationLevel(-10.0, t), QStringLiteral("normal"));
+        QCOMPARE(SettingsStore::deviationLevel(-10.01, t), QStringLiteral("yellow"));
+        QCOMPARE(SettingsStore::deviationLevel(-20.0, t), QStringLiteral("yellow"));
+        QCOMPARE(SettingsStore::deviationLevel(-20.01, t), QStringLiteral("blue"));
+        QCOMPARE(SettingsStore::deviationLevel(-300.0, t), QStringLiteral("blue"));
+        QCOMPARE(SettingsStore::deviationLevel(std::numeric_limits<double>::quiet_NaN(), t), QStringLiteral("none"));
+        QCOMPARE(SettingsStore::deviationLevel(std::numeric_limits<double>::infinity(), t), QStringLiteral("none"));
+    }
+
     void deviationThresholdsRoundTripAndValidate()
     {
         const QString connectionName = QStringLiteral("TestDeviationThresholdDb");
@@ -833,28 +850,43 @@ private slots:
             QVERIFY(db.open());
             QVERIFY(DBSchema::ensureAllTables(db));
 
-            // 未配置时为默认 -10 / -20
+            // 未配置时为默认 10 / -10 / -20
             SettingsStore::DeviationThresholds t = SettingsStore::loadDeviationThresholds(db);
-            QCOMPARE(t.warn, -10.0);
-            QCOMPARE(t.danger, -20.0);
+            QCOMPARE(t.red, 10.0);
+            QCOMPARE(t.yellow, -10.0);
+            QCOMPARE(t.blue, -20.0);
 
-            QVERIFY(SettingsStore::saveDeviationThresholds(db, -8.5, -15.25));
+            // 旧库只有黄色(warn)/旧红色(danger)两个键：沿用为黄色 / 蓝色，红色上限取默认
+            QVERIFY(DBSchema::setConfig(db, QStringLiteral("deviation/warnThreshold"), QStringLiteral("-8")));
+            QVERIFY(DBSchema::setConfig(db, QStringLiteral("deviation/dangerThreshold"), QStringLiteral("-16")));
             t = SettingsStore::loadDeviationThresholds(db);
-            QCOMPARE(t.warn, -8.5);
-            QCOMPARE(t.danger, -15.25);
+            QCOMPARE(t.red, 10.0);
+            QCOMPARE(t.yellow, -8.0);
+            QCOMPARE(t.blue, -16.0);
 
-            // 红色阈值必须小于黄色阈值；非有限值和超范围值拒绝，保留原值
-            QVERIFY(!SettingsStore::saveDeviationThresholds(db, -20.0, -10.0));
-            QVERIFY(!SettingsStore::saveDeviationThresholds(db, -10.0, -10.0));
-            QVERIFY(!SettingsStore::saveDeviationThresholds(db, std::numeric_limits<double>::quiet_NaN(), -20.0));
-            QVERIFY(!SettingsStore::saveDeviationThresholds(db, -10.0, -5000.0));
-            QCOMPARE(SettingsStore::loadDeviationThresholds(db).warn, -8.5);
+            QVERIFY(SettingsStore::saveDeviationThresholds(db, 6.5, -8.5, -15.25));
+            t = SettingsStore::loadDeviationThresholds(db);
+            QCOMPARE(t.red, 6.5);
+            QCOMPARE(t.yellow, -8.5);
+            QCOMPARE(t.blue, -15.25);
+
+            // 红色须为正，且蓝 < 黄 < 红；非有限值和超范围值拒绝，保留原值
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, 0.0, -10.0, -20.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, -1.0, -10.0, -20.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, 10.0, -20.0, -10.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, 10.0, -10.0, -10.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, 5.0, 5.0, -10.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, 5.0, 8.0, -10.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, std::numeric_limits<double>::quiet_NaN(), -10.0, -20.0));
+            QVERIFY(!SettingsStore::saveDeviationThresholds(db, 10.0, -10.0, -5000.0));
+            QCOMPARE(SettingsStore::loadDeviationThresholds(db).red, 6.5);
 
             // 库中被改坏的值回到默认
             QVERIFY(DBSchema::setConfig(db, QStringLiteral("deviation/dangerThreshold"), QStringLiteral("abc")));
             t = SettingsStore::loadDeviationThresholds(db);
-            QCOMPARE(t.warn, -10.0);
-            QCOMPARE(t.danger, -20.0);
+            QCOMPARE(t.red, 10.0);
+            QCOMPARE(t.yellow, -10.0);
+            QCOMPARE(t.blue, -20.0);
             db.close();
         }
         QSqlDatabase::removeDatabase(connectionName);

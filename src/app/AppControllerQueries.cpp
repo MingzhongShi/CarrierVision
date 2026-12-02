@@ -17,6 +17,7 @@
 #include "common/StorageMonitor.h"
 #include "common/ImageExport.h"
 #include "common/LogExport.h"
+#include "common/AlertCsvLog.h"
 #include <QStandardPaths>
 #include <QUrl>
 #include <iostream>
@@ -108,29 +109,73 @@ QVariantMap AppController::deviationThresholds() const
     QMutexLocker locker(&m_dbMutex);
     QSqlDatabase db = QSqlDatabase::database();
     const SettingsStore::DeviationThresholds t = SettingsStore::loadDeviationThresholds(db);
-    return {{QStringLiteral("warn"), t.warn}, {QStringLiteral("danger"), t.danger}};
+    return {{QStringLiteral("red"), t.red}, {QStringLiteral("yellow"), t.yellow}, {QStringLiteral("blue"), t.blue}};
 }
 
-bool AppController::setDeviationThresholds(double warn, double danger)
+bool AppController::setDeviationThresholds(double red, double yellow, double blue)
 {
-    if (!SettingsStore::validDeviationThresholds(warn, danger)) {
-        LOG_WARN("偏差矩阵阈值无效，未保存: 黄色={}, 红色={}", warn, danger);
+    if (!SettingsStore::validDeviationThresholds(red, yellow, blue)) {
+        LOG_WARN("偏差矩阵阈值无效，未保存: 红色={}, 黄色={}, 蓝色={}", red, yellow, blue);
         return false;
     }
     {
         QMutexLocker locker(&m_dbMutex);
         QSqlDatabase db = QSqlDatabase::database();
-        if (!SettingsStore::saveDeviationThresholds(db, warn, danger)) {
-            LOG_ERROR("偏差矩阵阈值保存失败: 黄色={}, 红色={}", warn, danger);
+        if (!SettingsStore::saveDeviationThresholds(db, red, yellow, blue)) {
+            LOG_ERROR("偏差矩阵阈值保存失败: 红色={}, 黄色={}, 蓝色={}", red, yellow, blue);
             return false;
         }
     }
-    LOG_INFO("偏差矩阵阈值已保存: 偏差 < {} 为黄色, 偏差 < {} 为红色", warn, danger);
+    LOG_INFO("偏差矩阵阈值已保存: 偏差 > {} 为红色, 偏差 < {} 为黄色, 偏差 < {} 为蓝色", red, yellow, blue);
     return true;
 }
 
+QString AppController::deviationLevel(double deviation, double red, double yellow, double blue) const
+{
+    return SettingsStore::deviationLevel(deviation, {red, yellow, blue});
+}
+
+// 处置入库成功后：未检出轮位写入报警处置日志，并在桌面的报警处理记录 CSV 追加本次各轮位的行。
+// CSV 写入失败（如文件被 Excel 打开锁定）不影响已入库的处置状态，只在结果中提示。
+static void recordAlertDisposition(QVariantMap &result, const QString &kind, const QString &start, const QString &end,
+                                   int rack, int wheel, const QString &operatorName, const QList<int> &missed)
+{
+    const bool handled = kind == QLatin1String("handled");
+    const QDateTime now = QDateTime::currentDateTime();
+    const QString range = start + QStringLiteral(" 至 ") + end;
+    QList<QStringList> rows;
+    rows.append(AlertCsvLog::makeRow(now, rack, wheel,
+                                     handled ? AlertCsvLog::Mark::Handled : AlertCsvLog::Mark::FalseAlarm,
+                                     operatorName,
+                                     QStringLiteral("日期 %1，更新记录 %2 条")
+                                         .arg(range).arg(result.value(QStringLiteral("affected")).toLongLong())));
+    QVariantList missedList;
+    for (const int id : missed) {
+        LOG_INFO("报警处置未检出登记，操作员={}，架号={}，轮位={}，操作=未检出（人为更换，软件未检出），日期={} 至 {}，更新记录=0",
+                 operatorName.toStdString(), rack, WheelIdentity::logName(id).toStdString(),
+                 start.toStdString(), end.toStdString());
+        rows.append(AlertCsvLog::makeRow(now, rack, id, AlertCsvLog::Mark::Missed, operatorName,
+                                         QStringLiteral("人为更换轮，软件未检出（随 %1 处置登记）")
+                                             .arg(WheelIdentity::tagName(wheel))));
+        missedList.append(id);
+    }
+    const QString path = AlertCsvLog::defaultPath();
+    QString error;
+    const bool csvOk = AlertCsvLog::appendRows(path, rows, error);
+    if (csvOk)
+        LOG_INFO("报警处理记录已追加到 {}，{} 行", QDir::toNativeSeparators(path).toStdString(), rows.size());
+    else
+        LOG_WARN("报警处理记录 CSV 追加失败（处置状态已入库），架号={}，轮位={}：{}",
+                 rack, WheelIdentity::logName(wheel).toStdString(), error.toStdString());
+    result.insert(QStringLiteral("missed"), missedList);
+    result.insert(QStringLiteral("csvOk"), csvOk);
+    result.insert(QStringLiteral("csvPath"), QDir::toNativeSeparators(path));
+    if (!csvOk) result.insert(QStringLiteral("csvError"), error);
+}
+
 int AppController::requestAlertOperation(const QString &kind, const QString &start, const QString &end,
-                                         int rack, int wheel, int page, const QString &operatorName)
+                                         int rack, int wheel, int page, const QString &operatorName,
+                                         const QVariantList &missedWheels)
 {
     const int requestId = ++m_statsRequestSeq;
     const QString archiveDir = m_archiveDirectory;
@@ -151,10 +196,22 @@ int AppController::requestAlertOperation(const QString &kind, const QString &sta
             return requestId;
         }
     }
-    (void)QtConcurrent::run(&m_statsPool, [this, requestId, kind, start, end, rack, wheel, page, archiveDir, sourceDir, operatorText]() {
-        const QVariantMap result = SearchService::alertOperation(getThreadDatabase(), kind, start, end,
-                                                                 rack, wheel, page, archiveDir, sourceDir,
-                                                                 operatorText);
+    // 只有"已处理"可附带软件未检出的轮位；去重并排除本次处置的轮位
+    QList<int> missed;
+    if (kind == QLatin1String("handled")) {
+        for (const QVariant &value : missedWheels) {
+            const int id = WheelIdentity::validId(value);
+            if (id > 0 && id != wheel && !missed.contains(id)) missed.append(id);
+        }
+        std::sort(missed.begin(), missed.end());
+    }
+    (void)QtConcurrent::run(&m_statsPool, [this, requestId, kind, start, end, rack, wheel, page, archiveDir, sourceDir,
+                                           operatorText, disposition, missed]() {
+        QVariantMap result = SearchService::alertOperation(getThreadDatabase(), kind, start, end,
+                                                           rack, wheel, page, archiveDir, sourceDir,
+                                                           operatorText);
+        if (disposition && result.value(QStringLiteral("ok")).toBool())
+            recordAlertDisposition(result, kind, start, end, rack, wheel, operatorText, missed);
         QMetaObject::invokeMethod(this, [this, requestId, result]() {
             emit alertOperationFinished(requestId, result);
         }, Qt::QueuedConnection);
@@ -433,4 +490,9 @@ void AppController::openLogDirectory()
     const QString dirPath = AppLogger::getLogDirectory();
     QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));
     LOG_INFO("在系统管理器中打开日志目录: {}", dirPath.toStdString());
+}
+
+QString AppController::alertCsvFileName() const
+{
+    return AlertCsvLog::fileName();
 }

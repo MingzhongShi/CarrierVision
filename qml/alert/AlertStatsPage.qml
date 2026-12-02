@@ -30,6 +30,34 @@ Page {
     readonly property var handlerNames: appController ? appController.alertHandlers : []
     property string lastOperatorName: ""
     property string operatorError: ""
+    // "已处理"时人工换轮发现的、软件未检出的同架其他轮位（轮位号 1..16：1～8 走行轮，9～16 驱动轮）
+    property var missedWheels: []
+
+    function isMissedChecked(wheel) {
+        return missedWheels.indexOf(wheel) >= 0
+    }
+
+    function toggleMissedWheel(wheel) {
+        var list = missedWheels.slice()
+        var index = list.indexOf(wheel)
+        if (index >= 0) list.splice(index, 1)
+        else list.push(wheel)
+        list.sort(function(a, b) { return a - b })
+        missedWheels = list
+    }
+
+    function dispositionMessage(result) {
+        if (!result.ok) return result.error
+        var text = "已保存，本次处置 " + result.affected + " 条异常记录"
+        var missed = result.missed || []
+        if (missed.length > 0) {
+            var names = []
+            for (var i = 0; i < missed.length; ++i) names.push(appController.wheelTagName(Number(missed[i])))
+            text += "；登记未检出 " + names.join("、")
+        }
+        if (result.csvOk === true) text += "；已追加到桌面 " + appController.alertCsvFileName
+        return text
+    }
 
     function resetImage() {
         imageRequestId = -1
@@ -59,8 +87,10 @@ Page {
         lastOperatorName = operatorName
         var operation = pendingDisposition
         operationMessage = "正在保存处置状态…"
+        var missed = operation.kind === "handled" ? missedWheels.slice() : []
         dispositionRequestId = appController.requestAlertOperation(operation.kind, operation.start, operation.end,
-                                                                  operation.rack, operation.wheel, 1, operatorName)
+                                                                  operation.rack, operation.wheel, 1, operatorName,
+                                                                  missed)
         dispositionDialog.close()
     }
 
@@ -130,9 +160,12 @@ Page {
                 else root.operationMessage = result.error
             } else if (requestId === root.dispositionRequestId) {
                 root.dispositionRequestId = -1
-                root.operationMessage = result.ok
-                    ? "已保存，本次处置 " + result.affected + " 条异常记录"
-                    : result.error
+                root.operationMessage = root.dispositionMessage(result)
+                // CSV 被占用（如正在 Excel 中打开）时处置状态已入库，单独提醒，避免现场以为记录丢失
+                if (result.ok && result.csvOk === false) {
+                    csvWarningDialog.detail = result.csvError || ""
+                    csvWarningDialog.open()
+                }
                 if (result.ok) root.refreshRackCounts()
                 if (root.selectedRack > 0) root.loadWheelStatistics(root.selectedRack, true)
             } else if (requestId === root.wheelRequestId) {
@@ -622,7 +655,7 @@ Page {
         objectName: "dispositionDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(460, root.width - Theme.space6)
+        width: Math.min(520, root.width - Theme.space6)
         padding: Theme.space5
         modal: true
         closePolicy: Popup.CloseOnEscape
@@ -631,6 +664,7 @@ Page {
 
         onAboutToShow: {
             root.operatorError = ""
+            root.missedWheels = []
             var index = root.handlerNames.indexOf(root.lastOperatorName)
             if (index < 0 && root.lastOperatorName.length === 0 && root.handlerNames.length === 1)
                 index = 0
@@ -694,6 +728,107 @@ Page {
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.Wrap
             }
+            // 已处理：人工换轮时如发现软件未检出的其他破损轮，在此勾选，记录为"未检出"
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.space2
+                visible: root.pendingDisposition.kind === "handled"
+                spacing: Theme.space2
+
+                Label {
+                    text: "同时更换的其他轮（软件未检出）"
+                    color: Theme.text
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontCaption
+                    font.weight: Theme.fontMedium
+                }
+
+                Repeater {
+                    model: [{ title: "驱动轮", first: 9, tone: Theme.driveWheel },
+                            { title: "走行轮", first: 1, tone: Theme.walkWheel }]
+                    delegate: RowLayout {
+                        id: wheelGroup
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: Theme.space1
+
+                        Label {
+                            Layout.preferredWidth: 48
+                            text: wheelGroup.modelData.title
+                            color: wheelGroup.modelData.tone
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontCaption
+                            font.weight: Theme.fontMedium
+                        }
+
+                        Repeater {
+                            model: 8
+                            delegate: AbstractButton {
+                                id: wheelCheck
+                                required property int index
+                                readonly property int wheel: wheelGroup.modelData.first + index
+                                readonly property bool isCurrent: wheel === Number(root.pendingDisposition.wheel)
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 30
+                                checkable: true
+                                checked: isCurrent || root.isMissedChecked(wheel)
+                                enabled: !isCurrent
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.CheckBox
+                                Accessible.name: wheelGroup.modelData.title + (index + 1)
+                                onClicked: root.toggleMissedWheel(wheel)
+                                ToolTip.visible: isCurrent && hovered
+                                ToolTip.text: "本次处置的轮位"
+
+                                background: Rectangle {
+                                    radius: Theme.radiusSmall
+                                    color: wheelCheck.isCurrent ? Theme.pressed
+                                         : wheelCheck.checked ? Theme.accentSoft
+                                         : (wheelCheck.hovered ? Theme.hover : Theme.fieldFill)
+                                    border.width: wheelCheck.visualFocus ? 2 : 1
+                                    border.color: wheelCheck.visualFocus ? Theme.selectedBorder
+                                                : (wheelCheck.checked && !wheelCheck.isCurrent ? Theme.accent
+                                                   : (wheelCheck.hovered ? Theme.borderStrong : Theme.border))
+                                }
+                                contentItem: Item {
+                                    Row {
+                                        anchors.centerIn: parent
+                                        spacing: 3
+                                        AppIcon {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            name: wheelCheck.checked ? "icon_check_square" : "icon_square"
+                                            size: 12
+                                            color: wheelCheck.isCurrent ? Theme.disabled
+                                                 : (wheelCheck.checked ? Theme.accent : Theme.textSoft)
+                                        }
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: wheelCheck.index + 1
+                                            color: wheelCheck.isCurrent ? Theme.disabled : Theme.text
+                                            font.family: Theme.fontSans
+                                            font.features: Theme.fontFeaturesTabular
+                                            font.pixelSize: Theme.fontCaption
+                                            font.weight: wheelCheck.checked ? Theme.fontMedium : Theme.fontRegular
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: root.missedWheels.length > 0
+                          ? "已勾选 " + root.missedWheels.length + " 个轮，确认后逐个记录为“未检出”（人为更换，软件未检出）。"
+                          : "如人工更换时发现软件未检出的破损驱动轮 / 走行轮，请在此勾选。"
+                    color: Theme.muted
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontCaption
+                    wrapMode: Text.Wrap
+                }
+            }
+
             Label {
                 Layout.topMargin: Theme.space2
                 text: "处置人员"
@@ -846,6 +981,82 @@ Page {
                     enabled: root.dispositionRequestId === -1
                     onClicked: root.confirmDisposition()
                 }
+            }
+        }
+    }
+
+    Dialog {
+        id: csvWarningDialog
+        objectName: "csvWarningDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(460, root.width - Theme.space6)
+        padding: Theme.space5
+        modal: true
+        closePolicy: Popup.CloseOnEscape
+
+        property string detail: ""
+
+        background: Rectangle {
+            color: Theme.surfaceFloating
+            radius: Theme.radiusLarge
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        header: RowLayout {
+            spacing: Theme.space2
+            AppIcon {
+                Layout.leftMargin: Theme.space5
+                Layout.topMargin: Theme.space3
+                name: "icon_warning"
+                size: 18
+                color: Theme.warn
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.space3
+                Layout.rightMargin: Theme.space5
+                text: "处置已保存，但 CSV 记录未写入"
+                color: Theme.text
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontTitle
+                font.weight: Theme.fontMedium
+                wrapMode: Text.Wrap
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.space2
+            Label {
+                Layout.fillWidth: true
+                text: "处置状态已入库。桌面上的 " + appController.alertCsvFileName
+                      + " 可能正在 Excel 中打开，请关闭该文件；本次处置的 CSV 行未追加，可在“日志 → 报警处置”中查到本次记录。"
+                color: Theme.textSoft
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: csvWarningDialog.detail.length > 0
+                text: csvWarningDialog.detail
+                color: Theme.muted
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.Wrap
+            }
+        }
+
+        footer: Item {
+            implicitHeight: Theme.space6 * 2
+            ActionButton {
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.space5
+                anchors.verticalCenter: parent.verticalCenter
+                text: "知道了"
+                variant: "secondary"
+                onClicked: csvWarningDialog.close()
             }
         }
     }

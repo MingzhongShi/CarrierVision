@@ -310,35 +310,54 @@ bool saveAlertHandlers(QSqlDatabase &db, const QStringList &names)
     return DBSchema::setConfig(db, QStringLiteral("alert/handlers"), QString::fromUtf8(json));
 }
 
-bool validDeviationThresholds(double warn, double danger)
+bool validDeviationThresholds(double red, double yellow, double blue)
 {
-    return std::isfinite(warn) && std::isfinite(danger)
-            && std::abs(warn) <= kDeviationThresholdLimit && std::abs(danger) <= kDeviationThresholdLimit
-            && danger < warn;
+    const auto inRange = [](double v) { return std::isfinite(v) && std::abs(v) <= kDeviationThresholdLimit; };
+    return inRange(red) && inRange(yellow) && inRange(blue) && red > 0 && blue < yellow && yellow < red;
 }
 
 DeviationThresholds loadDeviationThresholds(QSqlDatabase &db)
 {
     DeviationThresholds defaults;
     if (!db.isOpen()) return defaults;
-    bool warnOk = false;
-    bool dangerOk = false;
-    const double warn = DBSchema::getConfig(db, QStringLiteral("deviation/warnThreshold")).trimmed().toDouble(&warnOk);
-    const double danger = DBSchema::getConfig(db, QStringLiteral("deviation/dangerThreshold")).trimmed().toDouble(&dangerOk);
-    if (!warnOk || !dangerOk || !validDeviationThresholds(warn, danger)) return defaults;
-    return {warn, danger};
+    const auto read = [&db](const QString &key, double fallback, bool &ok) {
+        const QString text = DBSchema::getConfig(db, key).trimmed();
+        if (text.isEmpty()) {
+            ok = true;
+            return fallback;
+        }
+        return text.toDouble(&ok);
+    };
+    bool redOk = false;
+    bool yellowOk = false;
+    bool blueOk = false;
+    const double red = read(QStringLiteral("deviation/redThreshold"), defaults.red, redOk);
+    const double yellow = read(QStringLiteral("deviation/warnThreshold"), defaults.yellow, yellowOk);
+    const double blue = read(QStringLiteral("deviation/dangerThreshold"), defaults.blue, blueOk);
+    if (!redOk || !yellowOk || !blueOk || !validDeviationThresholds(red, yellow, blue)) return defaults;
+    return {red, yellow, blue};
 }
 
-bool saveDeviationThresholds(QSqlDatabase &db, double warn, double danger)
+bool saveDeviationThresholds(QSqlDatabase &db, double red, double yellow, double blue)
 {
-    if (!db.isOpen() || !validDeviationThresholds(warn, danger)) return false;
+    if (!db.isOpen() || !validDeviationThresholds(red, yellow, blue)) return false;
     if (!db.transaction()) return false;
-    if (!DBSchema::setConfig(db, QStringLiteral("deviation/warnThreshold"), QString::number(warn, 'g', 10))
-        || !DBSchema::setConfig(db, QStringLiteral("deviation/dangerThreshold"), QString::number(danger, 'g', 10))) {
+    if (!DBSchema::setConfig(db, QStringLiteral("deviation/redThreshold"), QString::number(red, 'g', 10))
+        || !DBSchema::setConfig(db, QStringLiteral("deviation/warnThreshold"), QString::number(yellow, 'g', 10))
+        || !DBSchema::setConfig(db, QStringLiteral("deviation/dangerThreshold"), QString::number(blue, 'g', 10))) {
         db.rollback();
         return false;
     }
     return db.commit();
+}
+
+QString deviationLevel(double deviation, const DeviationThresholds &thresholds)
+{
+    if (!std::isfinite(deviation)) return QStringLiteral("none");
+    if (deviation > thresholds.red) return QStringLiteral("red");
+    if (deviation < thresholds.blue) return QStringLiteral("blue");
+    if (deviation < thresholds.yellow) return QStringLiteral("yellow");
+    return QStringLiteral("normal");
 }
 
 } // namespace SettingsStore

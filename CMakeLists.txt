@@ -113,6 +113,8 @@ qt_add_executable(CarrierVision
     src/common/ImageExport.h
     src/common/LogExport.cpp
     src/common/LogExport.h
+    src/common/AlertCsvLog.cpp
+    src/common/AlertCsvLog.h
     src/common/ZipWriter.cpp
     src/common/ZipWriter.h
     src/common/CrashHandler.cpp
@@ -459,6 +461,7 @@ if(BUILD_TESTING)
         src/data/DatabaseGuard.cpp src/data/DatabaseGuard.h
         src/common/ImageExport.cpp src/common/ImageExport.h
         src/common/LogExport.cpp src/common/LogExport.h
+        src/common/AlertCsvLog.cpp src/common/AlertCsvLog.h
         src/common/ZipWriter.cpp src/common/ZipWriter.h
         src/common/AgcUtils.cpp src/common/AgcUtils.h
         src/common/AppLogger.cpp src/common/AppLogger.h)

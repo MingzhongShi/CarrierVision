@@ -32,6 +32,7 @@ class AppController : public QObject
     Q_PROPERTY(QString imagesDirectory READ archiveDirectory NOTIFY archiveDirectoryChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusMessageChanged)
     Q_PROPERTY(QString currentSerialsRaw READ currentSerialsRaw NOTIFY currentBatchChanged)
+    Q_PROPERTY(QString alertCsvFileName READ alertCsvFileName CONSTANT)
     Q_PROPERTY(QString currentReceivedAtText READ currentReceivedAtText NOTIFY currentBatchChanged)
     Q_PROPERTY(int currentRoundNumber READ currentRoundNumber NOTIFY currentBatchChanged)
     Q_PROPERTY(int currentCopiedCount READ currentCopiedCount NOTIFY currentBatchChanged)
@@ -89,6 +90,8 @@ public:
     Q_INVOKABLE QString wheelTagName(const QVariant &raw) const { return WheelIdentity::tagName(raw); }
     Q_INVOKABLE int wheelFromTagName(const QString &name) const { return WheelIdentity::rawForTag(name); }
     Q_INVOKABLE QString wheelLabel(const QVariant &raw) const { return WheelIdentity::label(raw); }
+    // 报警处理记录 CSV 的文件名（位于当前用户桌面）
+    QString alertCsvFileName() const;
     Q_INVOKABLE QString wheelCsvIdentity(const QVariant &raw) const { return WheelIdentity::csvIdentity(raw); }
 
     // 所有查询/跨页跳转参数始终是轮位，0 表示不筛选轮位。
@@ -122,17 +125,22 @@ public:
     Q_INVOKABLE void setSlotMapping(int sourceOneBased, int targetValue);
     // 报警操作在后台线程执行，结果通过请求编号返回，页面丢弃过期响应。
     // 处置操作（handled / falseAlarm）必须提供系统设置中预设的处置人员姓名，写入处置日志。
+    // handled 时 missedWheels 为人工换轮时发现的、软件未检出的同架其他轮位（1..16），逐个记为"未检出"。
+    // 处置成功后在当前用户桌面的报警处理记录 CSV 中追加行（结果中 csvOk / csvError / csvPath）。
     Q_INVOKABLE int requestAlertOperation(const QString &kind, const QString &start, const QString &end,
                                           int rack, int wheel, int page = 1,
-                                          const QString &operatorName = QString());
+                                          const QString &operatorName = QString(),
+                                          const QVariantList &missedWheels = {});
     Q_SIGNAL void alertOperationFinished(int requestId, const QVariantMap &result);
     // 报警处置人员名单（系统设置中维护）。add 返回空串表示成功，否则为失败原因。
     QStringList alertHandlers() const;
     Q_INVOKABLE QString addAlertHandler(const QString &name);
     Q_INVOKABLE bool removeAlertHandler(const QString &name);
-    // 偏差矩阵着色阈值 {warn, danger}；set 在 danger < warn 且数值有效时保存并返回 true
+    // 偏差矩阵着色阈值 {red, yellow, blue}；set 在 red > 0 且 blue < yellow < red 时保存并返回 true
     Q_INVOKABLE QVariantMap deviationThresholds() const;
-    Q_INVOKABLE bool setDeviationThresholds(double warn, double danger);
+    Q_INVOKABLE bool setDeviationThresholds(double red, double yellow, double blue);
+    // 单元格着色等级 red / yellow / blue / normal / none，规则见 SettingsStore::deviationLevel
+    Q_INVOKABLE QString deviationLevel(double deviation, double red, double yellow, double blue) const;
     // 异步统计：kind 与参数见 StatsService::run；结果经 statsReady 返回。
     Q_INVOKABLE int requestStats(const QString &kind, const QVariantList &args = {});
     // 某架号某轮位最新一张检测图像，后台查询，结果经 latestWheelImageReady 返回（无记录时为空 map）
