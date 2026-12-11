@@ -74,8 +74,9 @@ Page {
         dispositionDialog.open()
     }
 
+    // 第一步：校验处置人员后弹出二次确认，防止误点【确认…】直接提交
     function confirmDisposition() {
-        if (dispositionRequestId !== -1 || !pendingDisposition.kind) return
+        if (dispositionRequestId !== -1 || !pendingDisposition.kind || finalConfirmDialog.visible) return
         // 可从名单选择，也可直接填写名单外的姓名
         var operatorName = String(operatorCombo.editText).trim()
         if (operatorName.length === 0) {
@@ -84,6 +85,13 @@ Page {
             return
         }
         operatorError = ""
+        finalConfirmDialog.operatorName = operatorName
+        finalConfirmDialog.open()
+    }
+
+    // 第二步：二次确认后才真正提交处置
+    function submitDisposition(operatorName) {
+        if (dispositionRequestId !== -1 || !pendingDisposition.kind) return
         lastOperatorName = operatorName
         var operation = pendingDisposition
         operationMessage = "正在保存处置状态…"
@@ -91,6 +99,7 @@ Page {
         dispositionRequestId = appController.requestAlertOperation(operation.kind, operation.start, operation.end,
                                                                   operation.rack, operation.wheel, 1, operatorName,
                                                                   missed)
+        finalConfirmDialog.close()
         dispositionDialog.close()
     }
 
@@ -677,7 +686,10 @@ Page {
             if (operatorCombo.contentItem && operatorCombo.contentItem.selectAll)
                 operatorCombo.contentItem.selectAll()
         }
-        onClosed: root.pendingDisposition = ({})
+        onClosed: {
+            finalConfirmDialog.close()
+            root.pendingDisposition = ({})
+        }
 
         background: Rectangle {
             color: Theme.surfaceFloating
@@ -980,6 +992,112 @@ Page {
                     variant: "danger"
                     enabled: root.dispositionRequestId === -1
                     onClicked: root.confirmDisposition()
+                }
+            }
+        }
+    }
+
+    // 二次确认：叠在处置对话框之上，默认焦点在“返回修改”，避免误触直接提交
+    Dialog {
+        id: finalConfirmDialog
+        objectName: "dispositionFinalConfirmDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(440, root.width - Theme.space6)
+        padding: Theme.space5
+        modal: true
+        closePolicy: Popup.CloseOnEscape
+
+        property string operatorName: ""
+
+        onOpened: backFinalConfirmButton.forceActiveFocus()
+
+        background: Rectangle {
+            color: Theme.surfaceFloating
+            radius: Theme.radiusLarge
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        header: RowLayout {
+            spacing: Theme.space2
+            AppIcon {
+                Layout.leftMargin: Theme.space5
+                Layout.topMargin: Theme.space3
+                name: "icon_warning"
+                size: 18
+                color: Theme.danger
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.space3
+                Layout.rightMargin: Theme.space5
+                text: "再次确认标记为" + dispositionDialog.actionText + "？"
+                color: Theme.text
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontTitle
+                font.weight: Theme.fontMedium
+                wrapMode: Text.Wrap
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.space2
+            Label {
+                Layout.fillWidth: true
+                text: "架号 #" + (root.pendingDisposition.rack || "") + " · "
+                      + (root.pendingDisposition.wheel ? appController.wheelLabel(root.pendingDisposition.wheel) : "")
+                      + " · " + (root.pendingDisposition.count || 0) + " 条记录"
+                color: Theme.text
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontBody
+                font.weight: Theme.fontMedium
+                font.features: Theme.fontFeaturesTabular
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: "处置人员：" + finalConfirmDialog.operatorName
+                      + (root.pendingDisposition.kind === "handled" && root.missedWheels.length > 0
+                         ? "\n另记录未检出轮 " + root.missedWheels.length + " 个" : "")
+                color: Theme.textSoft
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontCaption
+                font.features: Theme.fontFeaturesTabular
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: "提交后不可撤销。确认无误请点击“确定提交”，否则返回修改。"
+                color: Theme.textSoft
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.Wrap
+            }
+        }
+
+        footer: Item {
+            implicitHeight: Theme.space6 * 2
+
+            RowLayout {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Theme.space5
+                anchors.rightMargin: Theme.space5
+                spacing: Theme.space2
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    id: backFinalConfirmButton
+                    text: "返回修改"
+                    variant: "secondary"
+                    onClicked: finalConfirmDialog.close()
+                }
+                ActionButton {
+                    text: "确定提交"
+                    variant: "danger"
+                    enabled: root.dispositionRequestId === -1
+                    onClicked: root.submitDisposition(finalConfirmDialog.operatorName)
                 }
             }
         }
