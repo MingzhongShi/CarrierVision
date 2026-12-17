@@ -14,6 +14,13 @@ Item {
     property string securityMessage: ""
     property string handlerMessage: ""
     property bool handlerMessageIsError: false
+    property string nasMessage: ""
+    property bool nasMessageIsError: false
+
+    function showNasResult(error, okText) {
+        nasMessageIsError = error.length > 0;
+        nasMessage = error.length > 0 ? error : okText;
+    }
 
     function addHandler() {
         if (!appController)
@@ -1053,7 +1060,7 @@ Item {
 
                     ParamHeader {
                         title: "过期记录归档"
-                        description: "清理前把过期的检测记录按月份追加到 CSV（data/archive/record_年-月.csv），可用 Excel 打开。图片不归档。"
+                        description: "清理前把过期的检测记录按月份追加到 CSV（data/archive/record_年-月.csv），可用 Excel 打开。过期图片直接删除。"
                     }
                     ParamValue {
                         Combo {
@@ -1075,6 +1082,114 @@ Item {
                             }
                         }
                         Item { Layout.fillWidth: true }
+                    }
+
+                    RowDivider {}
+
+                    ParamHeader {
+                        title: "NAS 归档目录"
+                        description: "NAS 上用于存放旧图片的共享目录，填完整路径，例如 \\\\NAS\\images 或 Z:\\images。保存时检查目录能否访问。"
+                    }
+                    ParamValue {
+                        Field {
+                            id: nasRootInput
+                            Accessible.name: "NAS 归档目录"
+                            Layout.fillWidth: true
+                            text: appController ? appController.nasArchiveDirectory() : ""
+                            placeholderText: "如 \\\\NAS\\CarrierVision\\images"
+                            font.family: Theme.fontMono
+                            font.features: ({})
+                            onTextEdited: root.nasMessage = ""
+                        }
+                        ActionButton {
+                            Layout.preferredHeight: 36
+                            text: "保存目录"
+                            variant: "secondary"
+                            onClicked: {
+                                if (!appController)
+                                    return;
+                                root.showNasResult(appController.setNasArchiveDirectory(nasRootInput.text),
+                                                   "已保存 NAS 归档目录");
+                                nasRootInput.text = appController.nasArchiveDirectory();
+                            }
+                        }
+                        ActionButton {
+                            Layout.preferredHeight: 36
+                            text: "打开目录"
+                            variant: "secondary"
+                            enabled: nasRootInput.text.trim().length > 0
+                            onClicked: {
+                                if (appController)
+                                    appController.openNasArchiveDirectory();
+                            }
+                        }
+                    }
+
+                    RowDivider {}
+
+                    ParamHeader {
+                        title: "图片移到 NAS"
+                        description: "超过本地保留天数的日期文件夹，每天在清理时间移到 NAS。移走的图片仍可查看，到保留期限后一起删除。"
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
+                        spacing: Theme.space2
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Combo {
+                                id: nasEnabledCombo
+                                Layout.preferredWidth: 120
+                                model: ["关闭", "开启"]
+                                currentIndex: appController && appController.nasArchiveEnabled() ? 1 : 0
+                                onActivated: {
+                                    if (!appController)
+                                        return;
+                                    var error = appController.setNasArchiveEnabled(currentIndex === 1);
+                                    root.showNasResult(error, currentIndex === 1 ? "已开启 NAS 归档" : "已关闭 NAS 归档");
+                                    currentIndex = appController.nasArchiveEnabled() ? 1 : 0;
+                                }
+                            }
+                            UnitLabel { text: "本地保留" }
+                            DaysSpinBox {
+                                value: appController ? appController.nasKeepLocalDays() : 20
+                                onValueModified: {
+                                    if (appController)
+                                        appController.setNasKeepLocalDays(value);
+                                }
+                            }
+                            UnitLabel { text: "天" }
+                            Item { Layout.fillWidth: true }
+                            ActionButton {
+                                Layout.preferredHeight: 36
+                                text: appController && appController.nasArchiveRunning ? "正在归档" : "立即归档"
+                                variant: "secondary"
+                                enabled: appController && !appController.nasArchiveRunning
+                                         && nasEnabledCombo.currentIndex === 1
+                                onClicked: {
+                                    if (!appController)
+                                        return;
+                                    var error = appController.triggerNasArchive();
+                                    if (error.length > 0)
+                                        root.showNasResult(error, "");
+                                    else
+                                        root.nasMessage = "";
+                                }
+                            }
+                        }
+
+                        HintLabel {
+                            visible: root.nasMessage.length > 0
+                            text: root.nasMessage
+                            color: root.nasMessageIsError ? Theme.warn : Theme.textSoft
+                        }
+                        HintLabel {
+                            visible: text.length > 0
+                            text: appController ? appController.nasArchiveStatus : ""
+                        }
                     }
                 }
 

@@ -56,6 +56,10 @@ QString resolveRecordImage(const QString &imagePath, const QString &imageName,
 void noteImageStored(const QString &filePath);
 // 清空图片查找缓存（更换图像目录或测试时使用）
 void clearImageLookupCache();
+// NAS 归档目录：本地图像目录中找不到的图片，按相对图像目录的路径（日期子目录/文件名）再到此目录查找。
+// 空串表示未配置。所有线程共用，设置时会清空查找缓存
+void setNasImageRoot(const QString &root);
+QString nasImageRoot();
 
 // 某架号某轮位最新一条检测记录及其图像：filePath（找不到落盘文件时为图片名）、fileName、time、result；
 // 无记录或参数越界时返回空 map。会访问磁盘确认图片位置，只应在后台线程调用。

@@ -16,9 +16,12 @@ struct CleanupStats {
 
 // Deletes only DB-referenced, expired image files. Never deletes a directory.
 // 记录按实际落盘路径 image_path 分组（为空时按 imagename）；路径不安全的组只删除记录，保证每轮都有进展。
+// nasRoot 非空时，本地已不存在、已移到 NAS 归档目录的图片按相同的相对路径在 nasRoot 下删除
+// （nasRoot 需同时列入 managedRoots 才允许删除其中的文件）。
 bool cleanup(QSqlDatabase db, const QString &archiveRoot, const QStringList &managedRoots,
              const QDateTime &cutoff, int &removed, bool &more, QString &error,
-             CleanupStats *stats = nullptr, const QString &csvArchiveDir = QString());
+             CleanupStats *stats = nullptr, const QString &csvArchiveDir = QString(),
+             const QString &nasRoot = QString());
 
 // csvArchiveDir 非空时，过期记录删除前按记录月份追加到 csvArchiveDir/record_yyyy-MM.csv
 // （UTF-8 带 BOM，Excel 可直接打开）。列取 record 表当前全部列；表结构变化导致表头不同时
@@ -46,4 +49,28 @@ struct ImagePathMigration {
 ImagePathMigration migrateImagePathsToRelative(QSqlDatabase db, const QString &imageRoot,
                                                const std::atomic_bool *stop = nullptr,
                                                int batchRows = 5000, int pauseMs = 20);
+
+// NAS 归档：本地图像目录下早于 moveBefore 的 yyyy-MM-dd 日期目录，从最早的日期开始逐个文件移动到
+// nasRoot 下同名的日期目录（保持相对路径不变，record.image_path 无需改写）。
+// 每个文件先复制为 <目标>.cvpart、核对大小后改名，再删除本地文件；NAS 上已有同名同大小的文件视为
+// 上次已复制完成，直接删除本地文件；同名但大小不同时不覆盖、保留本地文件。只删除已清空的本地日期目录。
+// 早于 skipBefore 的日期目录不移动（即将被过期清理删除，不必占用 NAS 带宽）。
+// 带 .cv-pending 标记（上传提交中）和隐藏文件不移动。stop 置位时在文件之间停止。
+// 首次使用时在 nasRoot 下写入 .carriervision-archive 标记，过期清理据此允许删除 NAS 上的过期图片。
+inline constexpr const char *kNasMarkerFile = ".carriervision-archive";
+struct NasMoveStats {
+    bool ok = true;          // 目录可用且没有失败的文件
+    bool stopped = false;    // 因退出而中途停止
+    int days = 0;            // 已全部移走（本地目录已删除）的日期目录
+    int files = 0;           // 移动的文件
+    qint64 bytes = 0;
+    int failed = 0;          // 复制或删除失败、留在本地的文件
+    int conflicts = 0;       // NAS 上已有同名但大小不同的文件，保留本地
+    QString error;
+};
+// 校验 NAS 归档目录：非空、存在、不与本地图像目录相同或互相包含。通过返回空串
+QString validateNasRoot(const QString &localRoot, const QString &nasRoot);
+NasMoveStats moveExpiredDaysToNas(const QString &localRoot, const QString &nasRoot,
+                                  const QDate &moveBefore, const QDate &skipBefore = QDate(),
+                                  const std::atomic_bool *stop = nullptr);
 }

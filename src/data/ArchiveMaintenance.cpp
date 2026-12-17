@@ -15,6 +15,9 @@
 #include <QStandardPaths>
 #include <QCoreApplication>
 #include <QThread>
+#include <QDate>
+
+#include <algorithm>
 
 namespace {
 constexpr int kBatchSize = 500;
@@ -162,7 +165,7 @@ QString ArchiveMaintenance::archiveFileFor(const QString &csvArchiveDir, const Q
 
 bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
     const QStringList &roots, const QDateTime &cutoff, int &removed, bool &more, QString &error,
-    CleanupStats *stats, const QString &csvArchiveDir)
+    CleanupStats *stats, const QString &csvArchiveDir, const QString &nasRoot)
 {
     removed = 0; more = false;
     CleanupStats local;
@@ -197,8 +200,16 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
     for (const auto &key : keys) {
         const bool pathKey = pathKeys.contains(key);
         // image_path 可能是相对图像根目录的路径（新记录）或绝对路径（旧记录），统一转为绝对路径
-        const QString path = pathKey ? AgcUtils::imagePathFromRecord(key, archiveRoot)
-                                     : QDir::cleanPath(QDir(archiveRoot).absoluteFilePath(key));
+        QString path = pathKey ? AgcUtils::imagePathFromRecord(key, archiveRoot)
+                               : QDir::cleanPath(QDir(archiveRoot).absoluteFilePath(key));
+        // 本地已不存在：可能已按日期目录移到 NAS，按相同相对路径在 NAS 上删除
+        if (!nasRoot.isEmpty() && !QFileInfo::exists(path)) {
+            const QString relative = AgcUtils::toImageRootRelative(path, archiveRoot);
+            if (relative != path) {
+                const QString onNas = QDir::cleanPath(QDir(nasRoot).filePath(relative));
+                if (QFileInfo::exists(onNas)) path = onNas;
+            }
+        }
         if (QFileInfo::exists(path + ".cv-pending")) continue; // 上传提交中，下轮再处理
         groups.append({key, path, !key.isEmpty() && safeFile(path, roots)});
     }
@@ -273,8 +284,9 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
         const auto &path = file.first;
         if (!safeFile(path, roots) || QFileInfo::exists(path + ".cv-pending")) { success = false; continue; }
         bool refsOk = false;
-        const bool isReferenced = referenced(db, path, AgcUtils::toImageRootRelative(path, archiveRoot),
-                                             file.second, refsOk);
+        QString relative = AgcUtils::toImageRootRelative(path, archiveRoot);
+        if (relative == path && !nasRoot.isEmpty()) relative = AgcUtils::toImageRootRelative(path, nasRoot);
+        const bool isReferenced = referenced(db, path, relative, file.second, refsOk);
         if (!refsOk) { success = false; continue; }
         if (!isReferenced && QFileInfo::exists(path) && !QFile::remove(path)) { success = false; continue; }
         finished << path;
@@ -447,6 +459,187 @@ ArchiveMaintenance::ImagePathMigration ArchiveMaintenance::migrateImagePathsToRe
         }
         // 批次之间让出写锁，TCP 入库与图片回填不会被长时间阻塞
         if (pauseMs > 0) QThread::msleep(static_cast<unsigned long>(pauseMs));
+    }
+    return result;
+}
+
+namespace {
+#ifdef Q_OS_WIN
+constexpr Qt::CaseSensitivity kPathCase = Qt::CaseInsensitive;
+#else
+constexpr Qt::CaseSensitivity kPathCase = Qt::CaseSensitive;
+#endif
+
+bool sameOrInside(const QString &path, const QString &base)
+{
+    if (path.compare(base, kPathCase) == 0) return true;
+    QString prefix = base;
+    if (!prefix.endsWith(u'/')) prefix += u'/';
+    return path.startsWith(prefix, kPathCase);
+}
+
+QString canonicalOrClean(const QString &path)
+{
+    const QFileInfo info(path);
+    const QString canonical = info.canonicalFilePath();
+    return canonical.isEmpty() ? QDir::cleanPath(info.absoluteFilePath()) : canonical;
+}
+
+// 本地文件移到 NAS：复制为临时文件、核对大小、改名，最后删除本地文件
+enum class MoveOutcome { Moved, Failed, Conflict };
+MoveOutcome moveFileToNas(const QString &source, const QString &target, qint64 &bytes, QString &error)
+{
+    const QFileInfo src(source);
+    const qint64 size = src.size();
+    const QFileInfo dst(target);
+    if (dst.exists()) {
+        if (!dst.isFile() || dst.size() != size) {
+            error = QStringLiteral("NAS 上已有同名但大小不同的文件: %1").arg(target);
+            return MoveOutcome::Conflict;
+        }
+        // 上次已复制完成、尚未删除本地文件
+    } else {
+        if (!QDir().mkpath(dst.absolutePath())) {
+            error = QStringLiteral("无法创建 NAS 目录 %1").arg(dst.absolutePath());
+            return MoveOutcome::Failed;
+        }
+        const QString temp = target + QStringLiteral(".cvpart");
+        QFile::remove(temp);
+        if (!QFile::copy(source, temp)) {
+            error = QStringLiteral("复制到 NAS 失败: %1").arg(source);
+            QFile::remove(temp);
+            return MoveOutcome::Failed;
+        }
+        if (QFileInfo(temp).size() != size) {
+            error = QStringLiteral("NAS 上的副本大小不一致: %1").arg(target);
+            QFile::remove(temp);
+            return MoveOutcome::Failed;
+        }
+        if (!QFile::rename(temp, target)) {
+            error = QStringLiteral("NAS 上的临时文件改名失败: %1").arg(target);
+            QFile::remove(temp);
+            return MoveOutcome::Failed;
+        }
+    }
+    if (!QFile::remove(source)) {
+        error = QStringLiteral("已复制到 NAS，但本地文件删除失败（可能被占用），下次重试: %1").arg(source);
+        return MoveOutcome::Failed;
+    }
+    bytes += size;
+    return MoveOutcome::Moved;
+}
+
+// 自下而上删除已清空的目录；目录内仍有文件时 rmdir 会失败，从不递归删除
+bool removeEmptyDirs(const QString &dir)
+{
+    QDirIterator subs(dir, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks | QDir::Hidden);
+    QStringList children;
+    while (subs.hasNext()) children << subs.next();
+    for (const QString &child : std::as_const(children)) removeEmptyDirs(child);
+    return QDir().rmdir(dir);
+}
+} // namespace
+
+QString ArchiveMaintenance::validateNasRoot(const QString &localRoot, const QString &nasRoot)
+{
+    const QString trimmed = nasRoot.trimmed();
+    if (trimmed.isEmpty()) return QStringLiteral("未设置 NAS 归档目录");
+    if (!QDir::isAbsolutePath(QDir::fromNativeSeparators(trimmed)))
+        return QStringLiteral("NAS 归档目录必须是完整路径，例如 \\\\NAS\\images 或 Z:\\images");
+    const QFileInfo info(trimmed);
+    if (!info.isDir()) return QStringLiteral("NAS 归档目录不存在或无法访问: %1").arg(trimmed);
+    const QString nas = canonicalOrClean(trimmed);
+    const QString local = canonicalOrClean(localRoot);
+    if (sameOrInside(nas, local) || sameOrInside(local, nas))
+        return QStringLiteral("NAS 归档目录不能与本地图像目录相同或互相包含");
+    return QString();
+}
+
+ArchiveMaintenance::NasMoveStats ArchiveMaintenance::moveExpiredDaysToNas(
+    const QString &localRoot, const QString &nasRoot, const QDate &moveBefore, const QDate &skipBefore,
+    const std::atomic_bool *stop)
+{
+    NasMoveStats result;
+    auto fail = [&](const QString &reason) { result.ok = false; result.error = reason; return result; };
+    if (localRoot.trimmed().isEmpty() || !QFileInfo(localRoot).isDir()) return fail(QStringLiteral("本地图像目录不存在"));
+    if (!moveBefore.isValid()) return fail(QStringLiteral("归档日期无效"));
+    const QString invalid = validateNasRoot(localRoot, nasRoot);
+    if (!invalid.isEmpty()) return fail(invalid);
+
+    const QString nas = QDir::cleanPath(QFileInfo(nasRoot.trimmed()).absoluteFilePath());
+    const QString marker = QDir(nas).filePath(QString::fromLatin1(kNasMarkerFile));
+    if (!QFileInfo::exists(marker)) {
+        QFile file(marker);
+        if (!file.open(QIODevice::WriteOnly))
+            return fail(QStringLiteral("NAS 归档目录不可写: %1").arg(file.errorString()));
+        file.write("CarrierVision NAS image archive\n");
+        file.close();
+    }
+
+    static const QRegularExpression dayDir(QStringLiteral("^\\d{4}-\\d{2}-\\d{2}$"));
+    QList<QPair<QDate, QString>> days;
+    QDirIterator dirs(localRoot, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+    while (dirs.hasNext()) {
+        const QString path = dirs.next();
+        const QString name = dirs.fileName();
+        if (!dayDir.match(name).hasMatch()) continue;
+        const QDate day = QDate::fromString(name, QStringLiteral("yyyy-MM-dd"));
+        if (!day.isValid() || day >= moveBefore) continue;
+        if (skipBefore.isValid() && day < skipBefore) continue;
+        days.append({day, path});
+    }
+    std::sort(days.begin(), days.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    // NAS 断开时每个文件都会失败：连续失败过多就停止本轮，避免长时间空转
+    constexpr int kMaxConsecutiveFailures = 20;
+    int consecutiveFailures = 0;
+    const QDir localDir(localRoot);
+    for (const auto &day : std::as_const(days)) {
+        QDirIterator files(day.second, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        QStringList sources;
+        while (files.hasNext()) {
+            const QString path = files.next();
+            const QString name = files.fileName();
+            if (name.startsWith(u'.') || name.endsWith(QStringLiteral(".cv-pending"))) continue;
+            if (QFileInfo::exists(path + QStringLiteral(".cv-pending"))) continue;
+            sources << path;
+        }
+        for (const QString &source : std::as_const(sources)) {
+            if (stop && stop->load()) { result.stopped = true; return result; }
+            const QString relative = localDir.relativeFilePath(source);
+            if (relative.startsWith(QStringLiteral("..")) || QDir::isAbsolutePath(relative)) continue;
+            QString error;
+            switch (moveFileToNas(source, QDir(nas).filePath(relative), result.bytes, error)) {
+            case MoveOutcome::Moved:
+                ++result.files;
+                consecutiveFailures = 0;
+                break;
+            case MoveOutcome::Conflict:
+                ++result.conflicts;
+                if (result.conflicts <= 5) LOG_WARN("[NAS] {}", error.toStdString());
+                break;
+            case MoveOutcome::Failed:
+                ++result.failed;
+                if (result.failed <= 5) LOG_WARN("[NAS] {}", error.toStdString());
+                if (++consecutiveFailures >= kMaxConsecutiveFailures) {
+                    result.ok = false;
+                    result.error = QStringLiteral("连续 %1 个文件移动失败，本轮中止（NAS 可能已断开）: %2")
+                                       .arg(kMaxConsecutiveFailures).arg(error);
+                    return result;
+                }
+                break;
+            }
+        }
+        if (removeEmptyDirs(day.second)) {
+            ++result.days;
+            LOG_INFO("[NAS] 日期目录已全部移到 NAS: {}", day.first.toString(Qt::ISODate).toStdString());
+        }
+    }
+    if (result.failed > 0 || result.conflicts > 0) {
+        result.ok = false;
+        if (result.error.isEmpty())
+            result.error = QStringLiteral("%1 个文件移动失败、%2 个文件与 NAS 上的同名文件冲突，已保留在本地")
+                               .arg(result.failed).arg(result.conflicts);
     }
     return result;
 }
