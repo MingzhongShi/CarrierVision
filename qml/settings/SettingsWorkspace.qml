@@ -1060,7 +1060,7 @@ Item {
 
                     ParamHeader {
                         title: "过期记录归档"
-                        description: "清理前把过期的检测记录按月份追加到 CSV（data/archive/record_年-月.csv），可用 Excel 打开。图片不归档。"
+                        description: "清理前把过期的检测记录按月份追加到 CSV（data/archive/record_年-月.csv），可用 Excel 打开。过期图片直接删除。"
                     }
                     ParamValue {
                         Combo {
@@ -1129,7 +1129,7 @@ Item {
 
                     ParamHeader {
                         title: "图片移到 NAS"
-                        description: "图片先保存在本地；超过本地保留天数的日期文件夹，每天在清理时间从最早的日期开始移到 NAS（默认 20 天）。移走的图片仍可在界面中查看，超过上方保留期限后与记录一起删除。"
+                        description: "超过本地保留天数的日期文件夹，每天在清理时间移到 NAS。移走的图片仍可查看，到保留期限后一起删除。"
                     }
                     ColumnLayout {
                         Layout.fillWidth: true
