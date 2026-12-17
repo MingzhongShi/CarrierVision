@@ -31,6 +31,9 @@ class AppController : public QObject
     Q_PROPERTY(QString archiveDirectory READ archiveDirectory NOTIFY archiveDirectoryChanged)
     Q_PROPERTY(QString imagesDirectory READ archiveDirectory NOTIFY archiveDirectoryChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusMessageChanged)
+    // NAS 归档：最近一次运行结果与是否正在运行
+    Q_PROPERTY(QString nasArchiveStatus READ nasArchiveStatus NOTIFY nasArchiveChanged)
+    Q_PROPERTY(bool nasArchiveRunning READ nasArchiveRunning NOTIFY nasArchiveChanged)
     Q_PROPERTY(QString currentSerialsRaw READ currentSerialsRaw NOTIFY currentBatchChanged)
     Q_PROPERTY(QString alertCsvFileName READ alertCsvFileName CONSTANT)
     Q_PROPERTY(QString currentReceivedAtText READ currentReceivedAtText NOTIFY currentBatchChanged)
@@ -162,6 +165,18 @@ public:
     Q_INVOKABLE bool cleanupArchiveCsv() const;
     Q_INVOKABLE void setCleanupArchiveCsv(bool enabled);
     Q_INVOKABLE void openCsvArchiveDirectory();
+    // NAS 归档：图片先存本地，超过本地保留天数的日期目录（images/yyyy-MM-dd）每天移到 NAS 归档目录。
+    // 设置函数返回错误说明，成功返回空串
+    Q_INVOKABLE bool nasArchiveEnabled() const;
+    Q_INVOKABLE QString setNasArchiveEnabled(bool enabled);
+    Q_INVOKABLE QString nasArchiveDirectory() const;
+    Q_INVOKABLE QString setNasArchiveDirectory(const QString &path);
+    Q_INVOKABLE int nasKeepLocalDays() const;
+    Q_INVOKABLE void setNasKeepLocalDays(int days);
+    Q_INVOKABLE QString triggerNasArchive();
+    Q_INVOKABLE void openNasArchiveDirectory();
+    QString nasArchiveStatus() const { return m_nasStatus; }
+    bool nasArchiveRunning() const { return m_nasRunning; }
     Q_INVOKABLE bool saveHomepageDescription(const QString &description);
     Q_INVOKABLE bool isDarkMode() const;
     Q_INVOKABLE void setDarkMode(bool dark);
@@ -211,6 +226,7 @@ signals:
     void statsReady(int requestId, const QString &kind, const QVariant &result);
     void latestWarnOrErrorChanged();
     void storageStatusChanged();
+    void nasArchiveChanged();
     void alertHandlersChanged();
     void sourceDirectoryChanged();
     void archiveDirectoryChanged();
@@ -252,6 +268,7 @@ private:
     void setStatusMessage(const QString &message);
     void runScheduledTasks();
     void startMaintenance(bool emergency);
+    QString startNasArchive(bool manual);
     void checkStorage();
     QStringList storagePaths() const;
     void submitTcpBatch(const QJsonObject &batchData, TcpDataReceiver::BatchDone done);
@@ -320,6 +337,11 @@ private:
     int m_logExportSeq = 0;
     QString m_lastLogExportDir;
     bool m_cleanupRunning = false;
+    // NAS 归档在独立线程执行：网络存储慢，一次可能运行数小时，不能占用维护线程（备份、清理）
+    QThreadPool m_nasPool;
+    bool m_nasRunning = false;
+    QString m_nasStatus;
+    QDateTime m_lastNasAttempt;
     QTimer m_storageTimer;
     StorageMonitor::Level m_storageLevel = StorageMonitor::Level::Ok;
     QVariantMap m_storageStatus;

@@ -249,6 +249,7 @@ AppController::AppController(QObject *parent)
     m_maintenancePool.setMaxThreadCount(1);
     m_maintenancePool.setExpiryTimeout(-1);
     m_exportPool.setMaxThreadCount(1);
+    m_nasPool.setMaxThreadCount(1);
     m_writePool.setMaxThreadCount(1);
     m_writePool.setExpiryTimeout(-1);
     connect(&m_logWatcher, &QFutureWatcher<QVariantMap>::finished, this, [this]() {
@@ -281,6 +282,12 @@ AppController::AppController(QObject *parent)
 
     loadSettings();
     ensureDirectories();
+    {
+        // 已移到 NAS 的图片按 NAS 归档目录查找；关闭归档后旧图片仍可查看
+        QMutexLocker locker(&m_dbMutex);
+        QSqlDatabase db = QSqlDatabase::database();
+        SearchService::setNasImageRoot(DBSchema::getConfig(db, "nas/rootDirectory"));
+    }
     connect(&m_scheduleTimer, &QTimer::timeout, this, &AppController::runScheduledTasks);
     // 端口被占用等原因启动失败的服务每 30 秒自动重试；用户手动停止的不重试
     connect(&m_serviceRetryTimer, &QTimer::timeout, this, [this]() {
@@ -382,6 +389,7 @@ AppController::~AppController()
     m_statsPool.clear();
     m_statsPool.waitForDone();
     m_maintenancePool.waitForDone();
+    m_nasPool.waitForDone(); // 移动在文件之间检查 m_shuttingDown，最多等当前文件复制完
     m_exportPool.waitForDone();
     m_logPool.waitForDone();
     AppLogger::setLogCallback(nullptr);

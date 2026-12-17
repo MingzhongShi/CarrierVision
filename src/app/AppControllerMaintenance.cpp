@@ -89,6 +89,7 @@ struct MaintenanceRequest {
     int recoverPercent = 10;
     QString csvArchiveDir; // 为空时不归档
     QString dbPath;
+    QString nasRoot;       // NAS 归档目录（已移过去的图片随记录过期一并删除）；为空时不处理
 };
 
 struct MaintenanceResult {
@@ -116,14 +117,25 @@ MaintenanceResult runMaintenance(const MaintenanceRequest &request)
 {
     MaintenanceResult result;
     QSqlDatabase db = getThreadDatabase();
+    // NAS 上带归档标记的目录才允许删除其中的过期图片；NAS 断开时只按本地处理（访问网络路径放在维护线程）
+    QStringList cleanupRoots = request.managedRoots;
+    QString nasRoot;
+    if (!request.nasRoot.isEmpty()) {
+        if (QFileInfo::exists(QDir(request.nasRoot).filePath(QString::fromLatin1(ArchiveMaintenance::kNasMarkerFile)))) {
+            nasRoot = request.nasRoot;
+            cleanupRoots << nasRoot;
+        } else {
+            LOG_WARN("[CLEANUP] NAS 归档目录不可访问或未初始化，本次只清理本地图片: {}", request.nasRoot.toStdString());
+        }
+    }
     auto cleanTo = [&](int keepDays) {
         const QDateTime cutoff = QDateTime::currentDateTime().addDays(-keepDays);
         for (int batch = 0; batch < kMaxBatchesPerRun; ++batch) {
             int removed = 0;
             bool more = false;
             ArchiveMaintenance::CleanupStats stats;
-            if (!ArchiveMaintenance::cleanup(db, request.archiveRoot, request.managedRoots, cutoff,
-                                             removed, more, result.error, &stats, request.csvArchiveDir)) {
+            if (!ArchiveMaintenance::cleanup(db, request.archiveRoot, cleanupRoots, cutoff,
+                                             removed, more, result.error, &stats, request.csvArchiveDir, nasRoot)) {
                 result.ok = false;
                 return;
             }
@@ -186,6 +198,7 @@ void AppController::startMaintenance(bool emergency)
         request.recoverPercent = qBound(1, DBSchema::getConfigInt(db, "storage/warnPercent", 10), 90);
         if (DBSchema::getConfigBool(db, "cleanup/archiveCsv", true))
             request.csvArchiveDir = DBSchema::csvArchiveDirectory();
+        request.nasRoot = DBSchema::getConfig(db, "nas/rootDirectory").trimmed();
     }
     request.dbPath = DBSchema::defaultDatabasePath();
 
@@ -468,6 +481,20 @@ void AppController::runScheduledTasks()
         triggerCleanup();
     }
 
+    // NAS 归档：与清理同一时段每天一次；NAS 断开等原因未完成时每小时重试，直到当天完成
+    if (now.time().hour() >= runHour && !m_nasRunning
+        && (!m_lastNasAttempt.isValid() || m_lastNasAttempt.secsTo(now) >= 3600)) {
+        bool enabled = false;
+        QString lastNas;
+        {
+            QMutexLocker locker(&m_dbMutex);
+            QSqlDatabase db = QSqlDatabase::database();
+            enabled = DBSchema::getConfigBool(db, "nas/enabled", false);
+            lastNas = DBSchema::getConfig(db, "nas/lastRunDate");
+        }
+        if (enabled && lastNas != today) startNasArchive(false);
+    }
+
     // 数据库每日完整性检查与备份：与清理同一时段，在维护线程串行执行
     if (now.time().hour() >= runHour && lastBackup != today && !m_backupRunning) {
         m_backupRunning = true;
@@ -567,4 +594,154 @@ void AppController::openReportFile(const QString &fileName)
         return;
     }
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+// ========== NAS 归档 ==========
+
+bool AppController::nasArchiveEnabled() const
+{
+    QMutexLocker locker(&m_dbMutex);
+    QSqlDatabase db = QSqlDatabase::database();
+    return DBSchema::getConfigBool(db, "nas/enabled", false);
+}
+
+QString AppController::nasArchiveDirectory() const
+{
+    QMutexLocker locker(&m_dbMutex);
+    QSqlDatabase db = QSqlDatabase::database();
+    return DBSchema::getConfig(db, "nas/rootDirectory");
+}
+
+int AppController::nasKeepLocalDays() const
+{
+    QMutexLocker locker(&m_dbMutex);
+    QSqlDatabase db = QSqlDatabase::database();
+    return qBound(1, DBSchema::getConfigInt(db, "nas/keepLocalDays", 20), 3650);
+}
+
+QString AppController::setNasArchiveEnabled(bool enabled)
+{
+    if (enabled) {
+        const QString error = ArchiveMaintenance::validateNasRoot(m_archiveDirectory, nasArchiveDirectory());
+        if (!error.isEmpty()) return error;
+    }
+    {
+        QMutexLocker locker(&m_dbMutex);
+        QSqlDatabase db = QSqlDatabase::database();
+        DBSchema::setConfig(db, "nas/enabled", enabled ? QStringLiteral("true") : QStringLiteral("false"));
+        // 重新开启或改设置后当天可以再跑一次
+        DBSchema::setConfig(db, "nas/lastRunDate", QString());
+    }
+    m_lastNasAttempt = {};
+    LOG_INFO("[NAS] 设置图片按天数归档到 NAS: {}", enabled ? "开启" : "关闭");
+    return QString();
+}
+
+QString AppController::setNasArchiveDirectory(const QString &path)
+{
+    QString cleaned = path.trimmed();
+    if (!cleaned.isEmpty()) {
+        const QString error = ArchiveMaintenance::validateNasRoot(m_archiveDirectory, cleaned);
+        if (!error.isEmpty()) return error;
+        cleaned = QDir::toNativeSeparators(QDir::cleanPath(QDir::fromNativeSeparators(cleaned)));
+    } else if (nasArchiveEnabled()) {
+        return QStringLiteral("请先关闭 NAS 归档再清空目录");
+    }
+    {
+        QMutexLocker locker(&m_dbMutex);
+        QSqlDatabase db = QSqlDatabase::database();
+        DBSchema::setConfig(db, "nas/rootDirectory", cleaned);
+        DBSchema::setConfig(db, "nas/lastRunDate", QString());
+    }
+    m_lastNasAttempt = {};
+    SearchService::setNasImageRoot(cleaned);
+    LOG_INFO("[NAS] 设置 NAS 归档目录: {}", cleaned.toStdString());
+    return QString();
+}
+
+void AppController::setNasKeepLocalDays(int days)
+{
+    days = qBound(1, days, 3650);
+    {
+        QMutexLocker locker(&m_dbMutex);
+        QSqlDatabase db = QSqlDatabase::database();
+        DBSchema::setConfig(db, "nas/keepLocalDays", QString::number(days));
+        DBSchema::setConfig(db, "nas/lastRunDate", QString());
+    }
+    m_lastNasAttempt = {};
+    LOG_INFO("[NAS] 设置图片本地保留天数: {} 天", days);
+}
+
+QString AppController::triggerNasArchive()
+{
+    return startNasArchive(true);
+}
+
+void AppController::openNasArchiveDirectory()
+{
+    const QString dir = nasArchiveDirectory();
+    if (!dir.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::fromNativeSeparators(dir)));
+}
+
+QString AppController::startNasArchive(bool manual)
+{
+    if (m_nasRunning) return QStringLiteral("NAS 归档正在进行");
+    QString nasRoot;
+    int keepLocalDays = 20;
+    int cleanupKeepDays = 90;
+    {
+        QMutexLocker locker(&m_dbMutex);
+        QSqlDatabase db = QSqlDatabase::database();
+        nasRoot = DBSchema::getConfig(db, "nas/rootDirectory").trimmed();
+        keepLocalDays = qBound(1, DBSchema::getConfigInt(db, "nas/keepLocalDays", 20), 3650);
+        cleanupKeepDays = qBound(1, DBSchema::getConfigInt(db, "cleanup/keepDays", 90), 3650);
+    }
+    if (nasRoot.isEmpty()) return QStringLiteral("未设置 NAS 归档目录");
+    const QString localRoot = m_archiveDirectory;
+    const QDate today = QDate::currentDate();
+    // 保留最近 keepLocalDays 天（含今天）在本地；超过图片保留期限的日期目录即将被清理，不再移动
+    const QDate moveBefore = today.addDays(-(keepLocalDays - 1));
+    const QDate skipBefore = today.addDays(-cleanupKeepDays);
+
+    m_nasRunning = true;
+    m_lastNasAttempt = QDateTime::currentDateTime();
+    m_nasStatus = QStringLiteral("正在把 %1 之前的图片移到 NAS…").arg(moveBefore.toString(Qt::ISODate));
+    emit nasArchiveChanged();
+    LOG_INFO("[NAS] {}开始归档：本地保留 {} 天，移动 {} 之前的日期目录，{} -> {}", manual ? "手动" : "",
+             keepLocalDays, moveBefore.toString(Qt::ISODate).toStdString(),
+             localRoot.toStdString(), nasRoot.toStdString());
+
+    (void)QtConcurrent::run(&m_nasPool, [this, localRoot, nasRoot, moveBefore, skipBefore, today]() {
+        QElapsedTimer timer;
+        timer.start();
+        const ArchiveMaintenance::NasMoveStats result =
+            ArchiveMaintenance::moveExpiredDaysToNas(localRoot, nasRoot, moveBefore, skipBefore, &m_shuttingDown);
+        const qint64 elapsedSec = timer.elapsed() / 1000;
+        QMetaObject::invokeMethod(this, [this, result, today, elapsedSec]() {
+            m_nasRunning = false;
+            const QString summary = QStringLiteral("移动 %1 个文件（%2 MB），清空 %3 个日期目录，用时 %4 秒")
+                                        .arg(result.files).arg(result.bytes / 1048576.0, 0, 'f', 1)
+                                        .arg(result.days).arg(elapsedSec);
+            const QString time = QDateTime::currentDateTime().toString(QStringLiteral("MM-dd HH:mm"));
+            if (result.stopped) {
+                LOG_INFO("[NAS] 程序退出，归档暂停：{}", summary.toStdString());
+            } else if (result.ok) {
+                LOG_INFO("[NAS] 归档完成：{}", summary.toStdString());
+                m_nasStatus = QStringLiteral("%1 归档完成：%2").arg(time, summary);
+                QMutexLocker locker(&m_dbMutex);
+                QSqlDatabase db = QSqlDatabase::database();
+                DBSchema::setConfig(db, "nas/lastRunDate", today.toString(Qt::ISODate));
+            } else {
+                LOG_ERROR("[NAS] 归档未完成（{}），一小时后重试：{}", summary.toStdString(), result.error.toStdString());
+                m_nasStatus = QStringLiteral("%1 归档未完成：%2（%3）").arg(time, result.error, summary);
+                setStatusMessage(QStringLiteral("NAS 归档未完成：%1").arg(result.error));
+            }
+            if (result.files > 0) {
+                SearchService::clearImageLookupCache();
+                checkStorage();
+            }
+            emit nasArchiveChanged();
+        }, Qt::QueuedConnection);
+    });
+    return QString();
 }

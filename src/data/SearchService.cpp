@@ -35,6 +35,7 @@ struct DirState { bool exists = false; qint64 expiresAt = 0; };
 struct MissState { QString signature; qint64 expiresAt = 0; };
 
 QMutex s_cacheMutex;
+QString s_nasRoot; // 受 s_cacheMutex 保护
 QHash<QString, DirState> s_dirs;
 QHash<QString, MissState> s_misses;
 
@@ -110,6 +111,21 @@ void clearImageLookupCache()
     s_misses.clear();
 }
 
+void setNasImageRoot(const QString &root)
+{
+    const QString trimmed = root.trimmed();
+    QMutexLocker locker(&s_cacheMutex);
+    s_nasRoot = trimmed.isEmpty() ? QString() : QDir::cleanPath(QDir::fromNativeSeparators(trimmed));
+    s_dirs.clear();
+    s_misses.clear();
+}
+
+QString nasImageRoot()
+{
+    QMutexLocker locker(&s_cacheMutex);
+    return s_nasRoot;
+}
+
 QString resolveImagePath(const QString &rawName, const QString &archiveDir, const QString &sourceDir)
 {
     // 只在图像根目录内查找：绝对路径、盘符路径或带 .. 的名称只取文件名，不访问根目录之外的文件
@@ -178,19 +194,32 @@ QString resolveRecordImage(const QString &imagePath, const QString &imageName,
         if (!stored.isEmpty()) return stored;
     }
 
+    const QString nasRoot = nasImageRoot();
     const QString key = missKey(imageName);
     const QDateTime at = createTime.isEmpty() ? QDateTime() : AgcUtils::parseFlexibleDateTime(createTime, false);
-    const QString signature = archiveDir + u'|' + sourceDir + u'|' + imagePath + u'|'
+    const QString signature = archiveDir + u'|' + sourceDir + u'|' + nasRoot + u'|' + imagePath + u'|'
         + (at.isValid() ? at.date().toString(Qt::ISODate) : QString());
     if (recentlyMissing(key, signature)) return QString();
 
-    // 2. FTP 按接收日期存入的子目录（当前默认存储方式）：按记录日期及前后一天查找
-    const QString fileName = QFileInfo(QDir::fromNativeSeparators(imageName.trimmed())).fileName();
-    if (!archiveDir.isEmpty() && !fileName.isEmpty() && at.isValid()) {
-        for (int offset : {0, -1, 1}) {
-            const QString hit = existingFile(QDir(archiveDir).filePath(
-                at.date().addDays(offset).toString(QStringLiteral("yyyy-MM-dd")) + QLatin1Char('/') + fileName));
+    // 1b. 已移到 NAS 的图片：相对路径不变，按 NAS 归档目录解析
+    if (!recorded.isEmpty() && !nasRoot.isEmpty()) {
+        const QString relative = AgcUtils::toImageRootRelative(recorded, archiveDir);
+        if (relative != recorded) {
+            const QString hit = existingFile(QDir(nasRoot).filePath(relative));
             if (!hit.isEmpty()) return hit;
+        }
+    }
+
+    // 2. FTP 按接收日期存入的子目录（当前默认存储方式）：按记录日期及前后一天查找，本地之后查 NAS 归档目录
+    const QString fileName = QFileInfo(QDir::fromNativeSeparators(imageName.trimmed())).fileName();
+    if (!fileName.isEmpty() && at.isValid()) {
+        for (const QString &root : {archiveDir, nasRoot}) {
+            if (root.isEmpty()) continue;
+            for (int offset : {0, -1, 1}) {
+                const QString hit = existingFile(QDir(root).filePath(
+                    at.date().addDays(offset).toString(QStringLiteral("yyyy-MM-dd")) + QLatin1Char('/') + fileName));
+                if (!hit.isEmpty()) return hit;
+            }
         }
     }
 

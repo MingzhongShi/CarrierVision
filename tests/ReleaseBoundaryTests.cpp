@@ -574,6 +574,77 @@ private slots:
         QCOMPARE(ArchiveMaintenance::sweepOrphans(db, {dir.path()}, QDateTime::currentDateTime().addDays(-97), 100, error), 0);
         QVERIFY(QFile::exists(shared));
     }
+    // NAS 归档：超过本地保留天数的日期目录整体移到 NAS，相对路径不变；过期清理随后删除 NAS 上的图片
+    void nasArchiveMovesOldDayFoldersAndCleanupFollows() {
+        QTemporaryDir localDir, nasDir;
+        const QString local = QDir::cleanPath(localDir.path());
+        const QString nas = QDir::cleanPath(nasDir.path());
+        // 目录校验：必须存在，且不能与本地目录相同或互相包含
+        QVERIFY(!ArchiveMaintenance::validateNasRoot(local, QString()).isEmpty());
+        QVERIFY(!ArchiveMaintenance::validateNasRoot(local, nas + "/missing").isEmpty());
+        QVERIFY(!ArchiveMaintenance::validateNasRoot(local, local).isEmpty());
+        QVERIFY(QDir().mkpath(local + "/sub"));
+        QVERIFY(!ArchiveMaintenance::validateNasRoot(local, local + "/sub").isEmpty());
+        QVERIFY(ArchiveMaintenance::validateNasRoot(local, nas).isEmpty());
+
+        const QDate today(2026, 12, 17);
+        const QString oldDay = "2026-11-01", keptDay = "2026-12-10", expiredDay = "2026-08-01";
+        for (const QString &d : {oldDay, keptDay, expiredDay}) QVERIFY(QDir().mkpath(local + "/" + d));
+        QVERIFY(QDir().mkpath(local + "/" + oldDay + "/cam1"));
+        QVERIFY(makeImage(local + "/" + oldDay + "/a.png"));
+        QVERIFY(makeImage(local + "/" + oldDay + "/cam1/b.png"));
+        QVERIFY(makeImage(local + "/" + keptDay + "/c.png"));
+        QVERIFY(makeImage(local + "/" + expiredDay + "/d.png"));
+        // 上传提交中的文件不移动
+        QVERIFY(QDir().mkpath(local + "/2026-11-02"));
+        QVERIFY(makeImage(local + "/2026-11-02/pending.png"));
+        { QFile marker(local + "/2026-11-02/pending.png.cv-pending"); QVERIFY(marker.open(QIODevice::WriteOnly)); }
+        // NAS 上已有同名同大小的文件（上次复制完成后中断）：直接删除本地文件
+        QVERIFY(QDir().mkpath(nas + "/2026-11-03"));
+        QVERIFY(QDir().mkpath(local + "/2026-11-03"));
+        QVERIFY(makeImage(local + "/2026-11-03/e.png"));
+        QVERIFY(QFile::copy(local + "/2026-11-03/e.png", nas + "/2026-11-03/e.png"));
+        // 同名不同大小：不覆盖，保留本地
+        QVERIFY(QDir().mkpath(local + "/2026-11-04"));
+        QVERIFY(QDir().mkpath(nas + "/2026-11-04"));
+        QVERIFY(makeImage(local + "/2026-11-04/f.png"));
+        { QFile other(nas + "/2026-11-04/f.png"); QVERIFY(other.open(QIODevice::WriteOnly)); other.write("x"); }
+
+        const auto result = ArchiveMaintenance::moveExpiredDaysToNas(local, nas, today.addDays(-19), today.addDays(-90));
+        QCOMPARE(result.files, 3);
+        QCOMPARE(result.conflicts, 1);
+        QCOMPARE(result.failed, 0);
+        QVERIFY(!result.ok);
+        QCOMPARE(result.days, 2);
+        QVERIFY(QFile::exists(nas + "/" + oldDay + "/a.png"));
+        QVERIFY(QFile::exists(nas + "/" + oldDay + "/cam1/b.png"));
+        QVERIFY(!QFileInfo::exists(local + "/" + oldDay));
+        QVERIFY(!QFileInfo::exists(local + "/2026-11-03"));
+        QVERIFY(QFile::exists(local + "/2026-11-04/f.png"));
+        QVERIFY(QFile::exists(local + "/2026-11-02/pending.png"));
+        QVERIFY(QFile::exists(local + "/" + keptDay + "/c.png"));
+        QVERIFY(QFile::exists(local + "/" + expiredDay + "/d.png"));
+        QVERIFY(!QFileInfo::exists(nas + "/" + expiredDay));
+        QVERIFY(QFile::exists(nas + "/" + QString::fromLatin1(ArchiveMaintenance::kNasMarkerFile)));
+        QVERIFY(QDir(nas + "/" + oldDay).entryList({"*.cvpart"}, QDir::Files).isEmpty());
+
+        // 过期清理：记录存相对路径，本地已不存在时删除 NAS 上的同一文件；未过期记录引用的文件保留
+        QSqlQuery q(db);
+        q.prepare("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename,image_path) VALUES(:t,1,1,:w,1,:n,:p)");
+        auto add = [&](const QString &time, int wheel, const QString &name, const QString &path) {
+            q.bindValue(":t", time); q.bindValue(":w", wheel); q.bindValue(":n", name); q.bindValue(":p", path); return q.exec();
+        };
+        QVERIFY(add("2026-11-01 08:00:00", 1, "a.png", oldDay + "/a.png"));
+        QVERIFY(add("2026-11-01 08:00:00", 2, "b.png", oldDay + "/cam1/b.png"));
+        QVERIFY(add(AgcUtils::formatDateTime(QDateTime::currentDateTime()), 3, "b.png", oldDay + "/cam1/b.png"));
+        q.finish();
+        int removed = 0; bool more = false; QString error;
+        QVERIFY2(ArchiveMaintenance::cleanup(db, local, {local, nas}, QDateTime(QDate(2026, 11, 10), QTime(0, 0)),
+                                             removed, more, error, nullptr, QString(), nas), qPrintable(error));
+        QCOMPARE(removed, 1);
+        QVERIFY(!QFile::exists(nas + "/" + oldDay + "/a.png"));
+        QVERIFY(QFile::exists(nas + "/" + oldDay + "/cam1/b.png"));
+    }
     void imagePathMigrationIsBatchedResumableAndScoped() {
         QTemporaryDir dir;
         const QString root = QDir::cleanPath(dir.path());
