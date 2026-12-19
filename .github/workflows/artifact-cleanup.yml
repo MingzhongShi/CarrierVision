@@ -1,0 +1,34 @@
+# Keeps the account's GitHub Actions artifact storage small (2026-12-19, user's choice): every day, deletes this
+# repository's artifacts except those of its newest run and those of release tags (v*). A full storage quota had
+# failed every repository's uploads, and with them the builds.
+name: Artifact cleanup
+
+on:
+  schedule:
+    - cron: "17 19 * * *"   # 03:17 Beijing time
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Delete all but the newest run's artifacts (release tags kept)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            -q '.artifacts[] | select(.expired == false) | [.id, .created_at, (.workflow_run.id // 0), (.workflow_run.head_branch // "")] | @tsv' \
+            > artifacts.tsv
+          newest_run=$(sort -t$'\t' -k2,2r artifacts.tsv | awk -F'\t' '$4 !~ /^v[0-9]/ {print $3; exit}')
+          deleted=0
+          while IFS=$'\t' read -r id created run branch; do
+            if [[ "$branch" =~ ^v[0-9] ]] || [ "$run" = "$newest_run" ]; then continue; fi
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && deleted=$((deleted + 1))
+          done < artifacts.tsv
+          echo "kept the artifacts of run ${newest_run:-none} and of release tags; deleted ${deleted}"
