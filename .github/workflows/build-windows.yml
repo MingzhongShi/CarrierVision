@@ -65,6 +65,7 @@ jobs:
 
       - name: Upload Test Logs
         if: always()
+        continue-on-error: true  # a full artifact storage quota must not fail the build
         uses: actions/upload-artifact@v7
         with:
           name: Windows-test-logs
@@ -72,7 +73,7 @@ jobs:
             build/Testing/Temporary/LastTest.log
             build/WheelSelectionTests.txt
           if-no-files-found: ignore
-          retention-days: 3
+          retention-days: 1
 
       - name: Deploy Windows Package
         shell: pwsh
@@ -127,15 +128,17 @@ jobs:
       # artifact storage and failed every repository's CI (2026-12-18).
       - name: Upload Artifact
         if: github.event_name != 'pull_request'
+        continue-on-error: true  # a full artifact storage quota must not fail the build
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PACKAGE_NAME }}
           path: ${{ env.PACKAGE_NAME }}.zip
-          retention-days: 3
+          retention-days: 1
 
       - name: Upload Update Artifact
+        continue-on-error: true  # a full artifact storage quota must not fail the build
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.UPDATE_NAME }}
           path: ${{ env.UPDATE_NAME }}.zip
-          retention-days: 3
+          retention-days: 1
