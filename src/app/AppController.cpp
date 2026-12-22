@@ -251,7 +251,6 @@ AppController::AppController(QObject *parent)
     m_exportPool.setMaxThreadCount(1);
     m_nasPool.setMaxThreadCount(1);
     m_writePool.setMaxThreadCount(1);
-    m_warmPool.setMaxThreadCount(1);
     m_writePool.setExpiryTimeout(-1);
     connect(&m_logWatcher, &QFutureWatcher<QVariantMap>::finished, this, [this]() {
         m_logBusy = false;
@@ -365,14 +364,6 @@ AppController::AppController(QObject *parent)
     startTcpServer();
     QTimer::singleShot(0, this, &AppController::checkStorage); // 启动后立即检查一次磁盘空间
     QTimer::singleShot(5'000, this, &AppController::runScheduledTasks); // 补跑程序关闭期间错过的定时任务
-    // 每 30 分钟预热一次数据查询页默认条件用到的索引页（维护完成后另外各预热一次）
-    connect(&m_warmTimer, &QTimer::timeout, this, [this]() {
-        warmQueryCache(QStringLiteral("定时"));
-        startDayCountsBackfill(); // 上次回填失败时重试；已完成则直接返回
-    });
-    QTimer::singleShot(30'000, this, &AppController::startDayCountsBackfill);
-    m_warmTimer.start(30 * 60 * 1000);
-    QTimer::singleShot(60'000, this, [this]() { warmQueryCache(QStringLiteral("启动后")); });
 
     setStatusMessage(
         QStringLiteral("源目录 %1，归档目录 %2")
@@ -394,9 +385,7 @@ AppController::~AppController()
     ++m_searchGeneration;
     ++m_alertSearchGeneration;
     m_searchPool.clear();
-    m_warmTimer.stop();
     m_searchPool.waitForDone();
-    m_warmPool.waitForDone();
     m_statsPool.clear();
     m_statsPool.waitForDone();
     m_maintenancePool.waitForDone();

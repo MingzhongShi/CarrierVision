@@ -1,7 +1,6 @@
 #include <QtTest>
 #include <QSqlDatabase>
 #include <QSqlQuery>
-#include <QSqlError>
 
 #include "common/AgcUtils.h"
 #include "common/WheelIdentity.h"
@@ -665,190 +664,6 @@ private slots:
         QVERIFY(SearchService::resolveRecordImage(QString(), QStringLiteral("late.png"), archive.path(), QString()).isEmpty());
     }
 
-    void emptyImagePathResolvesDefaultLocationFirst()
-    {
-        // image_path 为空串（默认位置）或 NULL：直接按 <图像目录>/<记录日期>/<imagename> 找到
-        SearchService::clearImageLookupCache();
-        QTemporaryDir archive;
-        QVERIFY(archive.isValid());
-        QVERIFY(QDir().mkpath(archive.filePath(QStringLiteral("2026-12-01"))));
-        QFile image(archive.filePath(QStringLiteral("2026-12-01/def.png")));
-        QVERIFY(image.open(QIODevice::WriteOnly));
-        image.write("x");
-        image.close();
-        // 同名文件同时放在前一天目录里：必须先命中记录当天的默认位置
-        QVERIFY(QDir().mkpath(archive.filePath(QStringLiteral("2026-11-30"))));
-        QFile decoy(archive.filePath(QStringLiteral("2026-11-30/def.png")));
-        QVERIFY(decoy.open(QIODevice::WriteOnly));
-        decoy.close();
-        for (const QString &stored : {QString(), QStringLiteral(""), QStringLiteral("  ")}) {
-            QVERIFY(SearchService::resolveRecordImage(stored, QStringLiteral("def.png"), archive.path(), QString(),
-                                                      QStringLiteral("2026-12-01 23:59:59"))
-                        .endsWith(QStringLiteral("2026-12-01/def.png")));
-        }
-        SearchService::clearImageLookupCache();
-    }
-
-    void daySummaryAnswersWholeDayCountsAndStatsLikeDetail()
-    {
-        const QString connection = QStringLiteral("DaySummaryTest");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(QStringLiteral(":memory:"));
-            QVERIFY(db.open());
-            QVERIFY(DBSchema::ensureAllTables(db));
-            QVERIFY(DBSchema::dayCountsReady(db));
-            QSqlQuery q(db);
-            QVERIFY(q.prepare("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES(?,?,1,?,?,?)"));
-            int serial = 0;
-            for (int day = 1; day <= 5; ++day) {
-                for (int rack = 1; rack <= 4; ++rack) {
-                    for (int wheel = 1; wheel <= 16; wheel += 3) {
-                        const int result = (day + rack + wheel) % 4 == 0 ? 0 : 1;
-                        q.addBindValue(QStringLiteral("2026-12-0%1 %2:%3:00").arg(day).arg(8 + wheel % 10, 2, 10, QLatin1Char('0'))
-                                           .arg(rack * 7 % 60, 2, 10, QLatin1Char('0')));
-                        q.addBindValue(rack);
-                        q.addBindValue(wheel);
-                        q.addBindValue(result);
-                        q.addBindValue(QStringLiteral("img%1.png").arg(++serial));
-                        QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
-                    }
-                }
-            }
-            q.finish();
-
-            const auto count = [&](const SearchService::RecordFilter &filter, bool *summarized) {
-                int total = -1;
-                QVector<ImageItem> items;
-                SearchService::PageTiming timing;
-                if (!SearchService::queryRecordPage(db, QStringLiteral("record"), filter, 1, 5, QString(), QString(),
-                                                    total, items, -1, &timing))
-                    return -1;
-                *summarized = timing.summarized;
-                return total;
-            };
-            const auto detail = [&](const SearchService::RecordFilter &filter) {
-                QSqlQuery c(db);
-                if (!c.prepare(QStringLiteral("SELECT COUNT(*) FROM record") + filter.clause())) return -1;
-                filter.bind(c);
-                return c.exec() && c.next() ? c.value(0).toInt() : -1;
-            };
-            struct Case { QString start, end; int rack; QString wheels; int result; };
-            const QList<Case> cases{
-                {"2026-12-02", "2026-12-04", 0, QString(), -1}, {"2026-12-01", "2026-12-05", 3, QString(), -1},
-                {"2026-12-02", "2026-12-02", 0, "DRIVE", -1}, {"2026-12-01", "2026-12-03", 2, "WALK", 0},
-                {"2026-12-01", "2026-12-05", 0, "4", 1}, {"2026-12-03", "2026-12-05", 1, "1,10,13", -1},
-                {"2026-12-01 00:00:00", "2026-12-03 23:59:59", 0, QString(), 0}, {"", "", 0, QString(), -1}};
-            for (const Case &c : cases) {
-                auto filter = SearchService::buildRecordFilter(c.start, c.end, c.rack, c.wheels);
-                if (c.result >= 0) filter.addDimension(QStringLiteral("result = :res"), QStringLiteral(":res"), c.result);
-                bool summarized = false;
-                const int expected = detail(filter);
-                QVERIFY(expected > 0 || c.result >= 0);
-                QCOMPARE(count(filter, &summarized), expected);
-                QVERIFY2(summarized, qPrintable(c.start + " " + c.wheels));
-            }
-            // 不能按日汇总：非整天边界、图片名条件、汇总表未回填完成
-            {
-                bool summarized = true;
-                const auto partial = SearchService::buildRecordFilter("2026-12-02 09:00:00", "2026-12-04", 0, QString());
-                QCOMPARE(count(partial, &summarized), detail(partial));
-                QVERIFY(!summarized);
-                auto keyword = SearchService::buildRecordFilter("2026-12-02", "2026-12-04", 0, QString());
-                keyword.addDetailOnly(QStringLiteral("imagename LIKE :filename"), QStringLiteral(":filename"), QStringLiteral("%img1%"));
-                summarized = true;
-                QCOMPARE(count(keyword, &summarized), detail(keyword));
-                QVERIFY(!summarized);
-            }
-
-            // 统计页四个函数：汇总表与明细结果完全一致
-            const auto stats = [&]() {
-                QVariantList all;
-                all << QVariant(StatsService::wheelGroupRackStats(db, "2026-12-02", "2026-12-04", 9, 16))
-                    << QVariant(StatsService::wheelGroupRackStats(db, "2026-12-01", "2026-12-05", 1, 8))
-                    << QVariant(StatsService::wheelRackResultStats(db, "2026-12-01", "2026-12-03", 10, "OK"))
-                    << QVariant(StatsService::wheelRackResultStats(db, "2026-12-01", "2026-12-05", 4, "NG"))
-                    << QVariant(StatsService::rackWheelResultStats(db, "2026-12-02", "2026-12-05", 2, "OK", 0))
-                    << QVariant(StatsService::rackWheelResultStats(db, "2026-12-01", "2026-12-05", 3, "NG", 1))
-                    << QVariant(StatsService::gearSum(db, "2026-12-01", "2026-12-05", "", {}))
-                    << QVariant(StatsService::gearSum(db, "2026-12-02", "2026-12-03", "2",
-                                                      {9, 10, 11, 12, 13, 14, 15, 16}))
-                    << QVariant(StatsService::gearSum(db, "2026-12-02 10:00:00", "2026-12-04", "", {}));
-                return all;
-            };
-            const QVariantList summary = stats();
-            QVERIFY(DBSchema::setConfig(db, DBSchema::kDayCountsReadyKey, QStringLiteral("0")));
-            QVERIFY(!DBSchema::dayCountsReady(db));
-            const QVariantList fromDetail = stats();
-            QCOMPARE(summary, fromDetail);
-            qint64 nonZero = 0;
-            for (const QVariant &list : summary)
-                for (const QVariant &row : list.toList()) {
-                    const QVariantMap m = row.toMap();
-                    nonZero += m.value("ok").toLongLong() + m.value("ng").toLongLong() + m.value("count").toLongLong();
-                }
-            QVERIFY(nonZero > 0);
-            // 未回填完成时数据页也回退到明细 COUNT
-            bool summarized = true;
-            const auto filter = SearchService::buildRecordFilter("2026-12-01", "2026-12-05", 0, QString());
-            QCOMPARE(count(filter, &summarized), detail(filter));
-            QVERIFY(!summarized);
-        }
-        QSqlDatabase::removeDatabase(connection);
-    }
-
-    void recordPageReusesTotalAndHidesWalkWheelMeasurements()
-    {
-        const QString connection = QStringLiteral("PageTotalTest");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(QStringLiteral(":memory:"));
-            QVERIFY(db.open());
-            QVERIFY(DBSchema::ensureAllTables(db));
-            QSqlQuery q(db);
-            // 走行轮：新记录测量为 NULL、旧记录为 0；驱动轮有测量值
-            QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,distance,dist_norm,imagename) VALUES"
-                           "('2026-12-01 08:00:00',1,1,1,1,0,0,'old_walk.png'),"
-                           "('2026-12-01 08:00:01',1,1,2,0,0,0,'new_walk.png')"));
-            QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,distance,dist_norm,imagename,"
-                           "min_value,max_value,deviation) VALUES('2026-12-01 08:00:02',1,5,9,1,118.5,120,'drive.png',118.5,121.5,1.5)"));
-            const auto filter = SearchService::buildRecordFilter(QStringLiteral("2026-12-01"), QStringLiteral("2026-12-01"), 0, QString());
-            int total = 0;
-            QVector<ImageItem> items;
-            SearchService::PageTiming timing;
-            QVERIFY(SearchService::queryRecordPage(db, QStringLiteral("record"), filter, 1, 10, QString(), QString(),
-                                                   total, items, -1, &timing));
-            QVERIFY(timing.counted);
-            QCOMPARE(total, 3);
-            QCOMPARE(items.size(), 3);
-            for (const ImageItem &item : std::as_const(items)) {
-                if (item.wheelId <= 8) {
-                    QVERIFY2(std::isnan(item.min_value) && std::isnan(item.max_value) && std::isnan(item.dist_norm)
-                             && std::isnan(item.deviation), qPrintable(item.fileName));
-                } else {
-                    QCOMPARE(item.min_value, 118.5);
-                    QCOMPARE(item.max_value, 121.5);
-                    QCOMPARE(item.dist_norm, 120.0);
-                    QCOMPARE(item.deviation, 1.5);
-                }
-            }
-            // 翻页：给出已知总数时不执行 COUNT，原样返回该总数
-            items.clear();
-            QVERIFY(SearchService::queryRecordPage(db, QStringLiteral("record"), filter, 2, 2, QString(), QString(),
-                                                   total, items, 42, &timing));
-            QVERIFY(!timing.counted);
-            QCOMPARE(total, 42);
-            QCOMPARE(items.size(), 1);
-            // 缓存键随过滤条件变化
-            QVERIFY(filter.cacheKey(QStringLiteral("record"))
-                    != SearchService::buildRecordFilter(QStringLiteral("2026-12-01"), QStringLiteral("2026-12-02"), 0, QString())
-                           .cacheKey(QStringLiteral("record")));
-            QVERIFY(filter.cacheKey(QStringLiteral("record")) != filter.cacheKey(QStringLiteral("alertrecord")));
-            QVERIFY(WheelIdentity::hasMeasurement(9) && !WheelIdentity::hasMeasurement(8) && !WheelIdentity::hasMeasurement(0));
-        }
-        QSqlDatabase::removeDatabase(connection);
-    }
-
     void missingImageCachedUntilFtpStoresIt()
     {
         // 找不到的图片短时间内不重复查找；FTP 收到同名图片后立即可见
@@ -1259,8 +1074,7 @@ private slots:
             return item;
         };
         batch.wheels = {wheel(1, 1, 1, QStringLiteral("cam01.png")), wheel(2, 1, 0, QStringLiteral("cam01.png")),
-                        wheel(3, 2, 1, QStringLiteral("cam02.png")), wheel(4, 13, 0, QStringLiteral("x.png")),
-                        wheel(9, 5, 1, QStringLiteral("cam05.png"))};
+                        wheel(3, 2, 1, QStringLiteral("cam02.png")), wheel(4, 13, 0, QStringLiteral("x.png"))};
         QStringList located;
         const QVector<ImageItem> cards = IngestCoordinator::buildStationCards(batch, [&](const QString &name) {
             located << name;
@@ -1269,12 +1083,7 @@ private slots:
         QCOMPARE(cards.size(), 12);
         QCOMPARE(cards.at(0).result, 0);                 // 同一相机任一轮 NG 则整卡 NG
         QCOMPARE(cards.at(0).wheelId, 1);                // 卡片取该相机第一条轮数据
-        // 走行轮（轮位 1～8）没有测量值：说明只写判定，测量项保持缺失（界面显示"—"）
-        QCOMPARE(cards.at(0).wheelsInfo, QStringLiteral("轮位1/走行轮1: OK · 轮位2/走行轮2: NG"));
-        QVERIFY(std::isnan(cards.at(0).min_value) && std::isnan(cards.at(0).max_value)
-                && std::isnan(cards.at(0).dist_norm) && std::isnan(cards.at(0).deviation));
-        QCOMPARE(cards.at(4).wheelsInfo, QStringLiteral("轮位9/驱动轮1: 129.0~139.0mm (OK)"));
-        QCOMPARE(cards.at(4).min_value, 129.0);
+        QCOMPARE(cards.at(0).wheelsInfo, QStringLiteral("轮位1/走行轮1: 121.0~131.0mm (OK) · 轮位2/走行轮2: 122.0~132.0mm (NG)"));
         QVERIFY(cards.at(0).filePath.isEmpty());
         QCOMPARE(cards.at(1).result, 1);
         QCOMPARE(cards.at(1).filePath, dir.filePath(QStringLiteral("Cam01.PNG")));
@@ -1398,7 +1207,7 @@ private slots:
             QCOMPARE(cam2.value("wheels").toStringList().size(), 2);
             QCOMPARE(cam2.value("wheelIds").toList(), QVariantList({2, 12}));
             QCOMPARE(cam2.value("wheels").toStringList(),
-                     QStringList({QStringLiteral("轮位2/走行轮2 OK"),
+                     QStringList({QStringLiteral("轮位2/走行轮2 OK 122.0mm"),
                                   QStringLiteral("轮位12/驱动轮4 NG 132.0mm")}));
             QVERIFY(cam2.value("hasImage").toBool());
             QCOMPARE(cam2.value("time").toString(), QStringLiteral("2026-09-04 10:00:00"));

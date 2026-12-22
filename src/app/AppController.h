@@ -17,7 +17,6 @@
 #include <QVariantList>
 #include <QVector>
 #include <QMutex>
-#include <QReadWriteLock>
 #include <QTimer>
 #include <memory>
 #include <atomic>
@@ -268,10 +267,6 @@ private:
     void ftpPushRoot();
     void setStatusMessage(const QString &message);
     void runScheduledTasks();
-    // 每日清理、NAS 归档、数据库检查与备份（已到 runHour 且不在启动推迟期内时由 runScheduledTasks 调用）
-    void runDailyMaintenance(const QDateTime &now, const QString &today, const QString &lastCleanup,
-                             const QString &lastBackup, const QString &lastQuickCheck,
-                             bool nasEnabled, const QString &lastNas);
     void startMaintenance(bool emergency);
     QString startNasArchive(bool manual);
     void checkStorage();
@@ -367,23 +362,4 @@ private:
     std::atomic_bool m_shuttingDown{false}; // 退出时通知维护线程中的长任务（图片路径迁移）在批次之间停止
     std::atomic<int> m_searchGeneration{0};
     std::atomic<int> m_alertSearchGeneration{0};
-    // 分页查询的总数缓存：同一过滤条件翻页时沿用第一页的 COUNT（大范围、按图片名模糊查询时 COUNT 要数秒）。
-    // 过滤条件变化或回到第 1 页（重新查询）时重新统计。在查询线程读写，受 m_countCacheMutex 保护
-    struct CountCache { QString key; int total = -1; };
-    QMutex m_countCacheMutex;
-    CountCache m_recordCountCache;
-    CountCache m_alertCountCache;
-    int cachedCount(CountCache &cache, const QString &key, int page);
-    void storeCount(CountCache &cache, const QString &key, int total);
-    // 查询缓存预热（见 warmQueryCache）：独立的单线程池；m_queryGate 让预热与用户分页查询互斥
-    // （用户查询取读锁，可并行；预热只在没有用户查询时取写锁）
-    QThreadPool m_warmPool;
-    QTimer m_warmTimer;
-    std::atomic_bool m_warmRunning{false};
-    QReadWriteLock m_queryGate;
-    void warmQueryCache(const QString &reason);
-    // 按日汇总表（record_day_counts）的一次性回填：维护线程后台逐天执行，中断后下次从断点继续
-    void startDayCountsBackfill();
-    std::atomic_bool m_dayCountsBackfillRunning{false};
-    std::atomic_bool m_dayCountsReady{false};
 };
