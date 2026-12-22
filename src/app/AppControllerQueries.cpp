@@ -287,6 +287,19 @@ int AppController::requestRoundImages()
     return requestId;
 }
 
+int AppController::cachedCount(CountCache &cache, const QString &key, int page)
+{
+    QMutexLocker locker(&m_countCacheMutex);
+    return page > 1 && cache.key == key ? cache.total : -1;
+}
+
+void AppController::storeCount(CountCache &cache, const QString &key, int total)
+{
+    QMutexLocker locker(&m_countCacheMutex);
+    cache.key = key;
+    cache.total = total;
+}
+
 void AppController::searchPaged(const QString &startText, const QString &endText, const QString &serialKeyword, int rackNumber, const QString &wheelNo, const QString &resultFilter, int page, int pageSize)
 {
     if (page < 1) page = 1;
@@ -300,15 +313,12 @@ void AppController::searchPaged(const QString &startText, const QString &endText
         RecordFilter filter = buildRecordFilter(startText, endText, rackNumber, wheelNo);
         const QString serialToken = serialKeyword.trimmed();
         if (!serialToken.isEmpty()) {
-            filter.where << QStringLiteral("imagename LIKE :filename");
-            filter.binds.append({QStringLiteral(":filename"),
-                                 serialToken.contains('%') ? serialToken : QStringLiteral("%") + serialToken + QStringLiteral("%")});
+            filter.addDetailOnly(QStringLiteral("imagename LIKE :filename"), QStringLiteral(":filename"),
+                                 serialToken.contains('%') ? serialToken : QStringLiteral("%") + serialToken + QStringLiteral("%"));
         }
         int parsedResult = 0;
-        if (parseResultFilter(resultFilter, parsedResult)) {
-            filter.where << QStringLiteral("result = :res");
-            filter.binds.append({QStringLiteral(":res"), parsedResult});
-        }
+        if (parseResultFilter(resultFilter, parsedResult))
+            filter.addDimension(QStringLiteral("result = :res"), QStringLiteral(":res"), parsedResult);
 
         QSqlDatabase db = getThreadDatabase();
         if (!db.isValid() || !db.isOpen()) {
@@ -316,10 +326,24 @@ void AppController::searchPaged(const QString &startText, const QString &endText
             return;
         }
 
+        QElapsedTimer total;
+        total.start();
+        QReadLocker gate(&m_queryGate); // 后台缓存预热进行中时等它结束
+        const QString countKey = filter.cacheKey(QStringLiteral("record"));
+        const int knownTotal = cachedCount(m_recordCountCache, countKey, page);
         int totalCount = 0;
         QVector<ImageItem> items;
-        if (!queryRecordPage(db, QStringLiteral("record"), filter, page, pageSize, archiveDir, sourceDir, totalCount, items))
+        SearchService::PageTiming timing;
+        if (!queryRecordPage(db, QStringLiteral("record"), filter, page, pageSize, archiveDir, sourceDir, totalCount, items,
+                             knownTotal, &timing))
             return;
+        if (timing.counted) storeCount(m_recordCountCache, countKey, totalCount);
+        LOG_INFO("数据查询第 {} 页: 总数 {} 条（{}），统计 {} ms，数据 {} ms，图片查找 {} ms，合计 {} ms；"
+                 "范围 {} 至 {}，架号={}，轮位={}，图片名='{}'",
+                 page, totalCount, !timing.counted ? "沿用" : timing.summarized ? "按日汇总" : "COUNT",
+                 timing.countMs, timing.dataMs, timing.resolveMs,
+                 total.elapsed(), startText.toStdString(), endText.toStdString(), rackNumber, wheelNo.toStdString(),
+                 serialToken.toStdString());
         // 图片目录丢失时整页都缺图：每次查询只汇总一条，避免逐行告警刷屏并反复触发状态栏刷新
         QStringList missing;
         for (const ImageItem &item : std::as_const(items)) {
@@ -364,10 +388,22 @@ void AppController::alertSearchPaged(const QString &startText, const QString &en
         QSqlDatabase db = getThreadDatabase();
         if (!db.isValid() || !db.isOpen()) return;
 
+        QElapsedTimer total;
+        total.start();
+        QReadLocker gate(&m_queryGate); // 后台缓存预热进行中时等它结束
+        const QString countKey = filter.cacheKey(QStringLiteral("alertrecord"));
+        const int knownTotal = cachedCount(m_alertCountCache, countKey, page);
         int totalCount = 0;
         QVector<ImageItem> items;
-        if (!queryRecordPage(db, QStringLiteral("alertrecord"), filter, page, pageSize, archiveDir, sourceDir, totalCount, items))
+        SearchService::PageTiming timing;
+        if (!queryRecordPage(db, QStringLiteral("alertrecord"), filter, page, pageSize, archiveDir, sourceDir, totalCount, items,
+                             knownTotal, &timing))
             return;
+        if (timing.counted) storeCount(m_alertCountCache, countKey, totalCount);
+        LOG_INFO("报警查询第 {} 页: 总数 {} 条（{}），统计 {} ms，数据 {} ms，图片查找 {} ms，合计 {} ms；"
+                 "范围 {} 至 {}，架号={}，轮位={}",
+                 page, totalCount, timing.counted ? "COUNT" : "沿用", timing.countMs, timing.dataMs, timing.resolveMs,
+                 total.elapsed(), startText.toStdString(), endText.toStdString(), rackNumber, wheelNo.toStdString());
 
         if (m_alertSearchGeneration.load() != gen) return;
         QMetaObject::invokeMethod(this, [this, gen, items, totalCount]() {

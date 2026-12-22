@@ -83,6 +83,13 @@ inline QString rewriteLogWheel(const QString &message)
     return out;
 }
 
+// 轮位 1～8（相机 1～4 拍摄的走行轮）只做缺陷判定，没有测量值：只存 OK/NG，不存也不显示 distance/min/max/基准/偏差。
+// 历史记录中这些轮的测量列为 0，读取时同样按"无测量值"处理，界面显示"—"，不得显示成 0
+inline bool hasMeasurement(const QVariant &rawWheelId)
+{
+    return validId(rawWheelId) > 8;
+}
+
 inline QString csvIdentity(const QVariant &rawWheelId)
 {
     const int raw = validId(rawWheelId);

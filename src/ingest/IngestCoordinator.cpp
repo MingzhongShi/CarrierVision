@@ -75,20 +75,26 @@ QVector<ImageItem> buildStationCards(const ImageIngest::BatchData &batch,
 
         ImageItem &card = cards[camIdx];
         if (wheel.result == 0) card.result = 0;
+        // 走行轮（轮位 1～8）只做缺陷判定，没有测量值：卡片测量项保持缺失（显示"—"），说明只写判定
+        const bool measured = WheelIdentity::hasMeasurement(wheel.wheelId);
         if (card.fileName.isEmpty()) {
             card.fileName = wheel.imageName;
             card.wheelId = wheel.wheelId;
-            card.min_value = wheel.minValue;
-            card.max_value = wheel.maxValue;
-            card.dist_norm = wheel.baseValue;
-            card.deviation = wheel.deviation;
+            if (measured) {
+                card.min_value = wheel.minValue;
+                card.max_value = wheel.maxValue;
+                card.dist_norm = wheel.baseValue;
+                card.deviation = wheel.deviation;
+            }
         }
 
-        const QString description = QStringLiteral("%1: %2~%3mm (%4)")
-                                        .arg(WheelIdentity::label(wheel.wheelId))
-                                        .arg(wheel.minValue, 0, 'f', 1)
-                                        .arg(wheel.maxValue, 0, 'f', 1)
-                                        .arg(wheel.result ? "OK" : "NG");
+        const QString description = measured
+            ? QStringLiteral("%1: %2~%3mm (%4)")
+                  .arg(WheelIdentity::label(wheel.wheelId))
+                  .arg(wheel.minValue, 0, 'f', 1)
+                  .arg(wheel.maxValue, 0, 'f', 1)
+                  .arg(wheel.result ? "OK" : "NG")
+            : QStringLiteral("%1: %2").arg(WheelIdentity::label(wheel.wheelId)).arg(wheel.result ? "OK" : "NG");
         card.wheelsInfo = card.wheelsInfo.isEmpty() ? description
                                                     : card.wheelsInfo + QStringLiteral(" · ") + description;
 

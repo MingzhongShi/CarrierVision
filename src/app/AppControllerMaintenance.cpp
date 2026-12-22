@@ -48,6 +48,7 @@
 #include <QRandomGenerator>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QThread>
+#include <QScopeGuard>
 
 
 using AppControllerInternal::getThreadDatabase;
@@ -105,7 +106,11 @@ struct MaintenanceResult {
     bool compacted = false;
     DatabaseGuard::CompactResult compact;
     double freePercent = 100.0;
+    qint64 cleanupMs = 0;   // 过期记录、图片与孤儿图片清理
+    qint64 compactMs = 0;   // WAL 截断与空闲页回收
 };
+
+constexpr int kQuickCheckIntervalDays = 7;            // 整库 quick_check 每周一次；每日备份本身已完整读一遍库
 
 constexpr int kMinKeepDaysInEmergency = 7;  // 决策 D3：紧急清理最少保留最近 7 天
 constexpr int kOrphanGraceDays = 7;          // 决策 D3：孤儿图片超过保留期 7 天后删除
@@ -116,6 +121,8 @@ constexpr int kMaxBatchesPerRun = 200;       // 单次运行最多 200 批（约
 MaintenanceResult runMaintenance(const MaintenanceRequest &request)
 {
     MaintenanceResult result;
+    QElapsedTimer timer;
+    timer.start();
     QSqlDatabase db = getThreadDatabase();
     // NAS 上带归档标记的目录才允许删除其中的过期图片；NAS 断开时只按本地处理（访问网络路径放在维护线程）
     QStringList cleanupRoots = request.managedRoots;
@@ -167,11 +174,13 @@ MaintenanceResult runMaintenance(const MaintenanceRequest &request)
     result.effectiveKeepDays = keepDays;
     // 日志清理与数据库无关，数据库清理失败时也照常执行
     AppLogger::cleanupLogsOlderThanDays(request.logKeepDays);
+    result.cleanupMs = timer.restart();
 
     // 删除之后回收空闲页并把 WAL 写回主库、截断
     QString compactError;
     result.compacted = DatabaseGuard::compact(db, request.dbPath, result.compact, compactError);
     if (!result.compacted) LOG_WARN("[DB] 空间回收未完成: {}", compactError.toStdString());
+    result.compactMs = timer.elapsed();
     return result;
 }
 
@@ -234,6 +243,8 @@ void AppController::startMaintenance(bool emergency)
         const MaintenanceResult result = runMaintenance(request);
         QMetaObject::invokeMethod(this, [this, request, result]() {
             m_cleanupRunning = false;
+            LOG_INFO("{}清理用时 {} ms，空间回收用时 {} ms", request.emergency ? "紧急" : "",
+                     result.cleanupMs, result.compactMs);
             if (!result.ok) {
                 LOG_ERROR("{}清理未完成（已删除记录 {} 条、图片 {} 张）: {}", request.emergency ? "紧急" : "",
                           result.records, result.files, result.error.toStdString());
@@ -259,7 +270,81 @@ void AppController::startMaintenance(bool emergency)
                                  .arg(request.emergency ? QStringLiteral("紧急") : QString())
                                  .arg(result.records).arg(result.files).arg(result.orphans));
             checkStorage();
+            warmQueryCache(QStringLiteral("清理之后"));
         }, Qt::QueuedConnection);
+    });
+}
+
+// 查询缓存预热：现场库最近 7 天的时间覆盖索引约 7700 个叶子页，分散在整个库文件中；夜间备份（VACUUM INTO）
+// 和图片写入把它们挤出系统文件缓存后，当天第一次查询要在机械盘上随机读几千次（1～2 分钟）。
+// 维护完成后和每 30 分钟在后台执行一次数据查询页默认条件（最近 7 天、全部架号与轮位）的 COUNT，
+// 让这些索引页留在系统缓存中。只有一个后台线程、独立连接、最低优先级；与用户查询互斥：有用户查询时跳过本次，
+// 预热进行中开始的用户查询等它结束（它读的正是用户查询要读的页）。不跨次持有读事务
+void AppController::warmQueryCache(const QString &reason)
+{
+    if (m_shuttingDown.load() || m_warmRunning.exchange(true)) return;
+    (void)QtConcurrent::run(&m_warmPool, [this, reason]() {
+        QThread::currentThread()->setPriority(QThread::LowestPriority);
+        const auto done = qScopeGuard([this]() { m_warmRunning = false; });
+        if (!m_queryGate.tryLockForWrite()) {
+            LOG_INFO("查询缓存预热（{}）跳过：有用户查询正在执行", reason.toStdString());
+            return;
+        }
+        const auto unlock = qScopeGuard([this]() { m_queryGate.unlock(); });
+        QSqlDatabase db = getThreadDatabase();
+        if (!db.isValid() || !db.isOpen()) return;
+        const QDate today = QDate::currentDate();
+        const SearchService::RecordFilter filter = SearchService::buildRecordFilter(
+            today.addDays(-6).toString(Qt::ISODate), today.toString(Qt::ISODate), 0, QString());
+        QElapsedTimer timer;
+        timer.start();
+        qint64 count = -1;
+        {
+            QSqlQuery q(db);
+            if (q.prepare(QStringLiteral("SELECT COUNT(*) FROM record") + filter.clause())) {
+                filter.bind(q);
+                if (q.exec() && q.next()) count = q.value(0).toLongLong();
+            }
+            if (count < 0) LOG_WARN("查询缓存预热失败: {}", q.lastError().text().toStdString());
+            q.finish(); // 读完立即结束语句，不留读事务
+        }
+        const qint64 elapsed = timer.elapsed();
+        if (count < 0) return;
+        LOG_INFO("查询缓存预热（{}）: 最近 7 天 {} 条记录，COUNT 用时 {} ms", reason.toStdString(), count, elapsed);
+        if (elapsed > 10'000)
+            LOG_WARN("查询缓存预热用时 {} ms（超过 10 秒）：数据库所在磁盘很慢（可能是机械盘或盘被占满 I/O），"
+                     "首次查询会同样缓慢，建议把数据库放到固态盘", elapsed);
+    });
+}
+
+void AppController::startDayCountsBackfill()
+{
+    if (m_shuttingDown.load() || m_dayCountsReady.load() || m_dayCountsBackfillRunning.exchange(true)) return;
+    (void)QtConcurrent::run(&m_maintenancePool, [this]() {
+        const auto done = qScopeGuard([this]() { m_dayCountsBackfillRunning = false; });
+        QSqlDatabase db = getThreadDatabase();
+        if (!db.isValid() || !db.isOpen()) return;
+        if (DBSchema::dayCountsReady(db)) {
+            m_dayCountsReady = true;
+            return;
+        }
+        QThread::currentThread()->setPriority(QThread::LowPriority);
+        LOG_INFO("按日汇总表开始后台回填（完成前数据页与统计页按明细 COUNT）");
+        QElapsedTimer timer;
+        timer.start();
+        const DBSchema::DayCountsBackfill result = DBSchema::backfillDayCounts(db, &m_shuttingDown);
+        QThread::currentThread()->setPriority(QThread::NormalPriority);
+        if (!result.ok) {
+            LOG_WARN("按日汇总表回填中断（已处理 {} 天，用时 {} ms），30 分钟后重试: {}", result.days, timer.elapsed(),
+                     result.error.toStdString());
+            return;
+        }
+        if (!result.done) {
+            LOG_INFO("按日汇总表回填因退出暂停（已处理 {} 天），下次启动继续", result.days);
+            return;
+        }
+        m_dayCountsReady = true;
+        LOG_INFO("按日汇总表回填完成：{} 天，用时 {} ms", result.days, timer.elapsed());
     });
 }
 
@@ -463,6 +548,9 @@ void AppController::runScheduledTasks()
     QString lastCleanup;
     QString lastReport;
     QString lastBackup;
+    QString lastQuickCheck;
+    bool nasEnabled = false;
+    QString lastNas;
     {
         QMutexLocker locker(&m_dbMutex);
         QSqlDatabase db = QSqlDatabase::database();
@@ -470,9 +558,36 @@ void AppController::runScheduledTasks()
         lastCleanup = DBSchema::getConfig(db, "cleanup/lastRunDate");
         lastReport = DBSchema::getConfig(db, "report/lastWeek");
         lastBackup = DBSchema::getConfig(db, "db/lastBackupDate");
+        lastQuickCheck = DBSchema::getConfig(db, "db/lastQuickCheckDate");
+        nasEnabled = DBSchema::getConfigBool(db, "nas/enabled", false);
+        lastNas = DBSchema::getConfig(db, "nas/lastRunDate");
     }
 
-    if (now.time().hour() >= runHour && lastCleanup != today && !m_cleanupRunning) {
+    if (now.time().hour() >= runHour)
+        runDailyMaintenance(now, today, lastCleanup, lastBackup, lastQuickCheck, nasEnabled, lastNas);
+
+    // 周报：上周的报表在本周一 00:10 之后生成一次；与清理共用维护线程，串行执行
+    if (lastReport != lastWeek && now >= QDateTime(thisMonday, QTime(0, 10)) && !m_reportRunning) {
+        m_reportRunning = true;
+        const QDate monday = thisMonday.addDays(-7);
+        (void)QtConcurrent::run(&m_maintenancePool, [this, monday, lastWeek]() {
+            const bool ok = WeeklyReport::generateForWeek(getThreadDatabase(), monday);
+            QMetaObject::invokeMethod(this, [this, ok, lastWeek]() {
+                m_reportRunning = false;
+                if (!ok) return; // 失败时下一分钟重试
+                QMutexLocker locker(&m_dbMutex);
+                QSqlDatabase db = QSqlDatabase::database();
+                DBSchema::setConfig(db, "report/lastWeek", lastWeek);
+            }, Qt::QueuedConnection);
+        });
+    }
+}
+
+void AppController::runDailyMaintenance(const QDateTime &now, const QString &today, const QString &lastCleanup,
+                                        const QString &lastBackup, const QString &lastQuickCheck,
+                                        bool nasEnabled, const QString &lastNas)
+{
+    if (lastCleanup != today && !m_cleanupRunning) {
         {
             QMutexLocker locker(&m_dbMutex);
             QSqlDatabase db = QSqlDatabase::database();
@@ -482,32 +597,38 @@ void AppController::runScheduledTasks()
     }
 
     // NAS 归档：与清理同一时段每天一次；NAS 断开等原因未完成时每小时重试，直到当天完成
-    if (now.time().hour() >= runHour && !m_nasRunning
-        && (!m_lastNasAttempt.isValid() || m_lastNasAttempt.secsTo(now) >= 3600)) {
-        bool enabled = false;
-        QString lastNas;
-        {
-            QMutexLocker locker(&m_dbMutex);
-            QSqlDatabase db = QSqlDatabase::database();
-            enabled = DBSchema::getConfigBool(db, "nas/enabled", false);
-            lastNas = DBSchema::getConfig(db, "nas/lastRunDate");
-        }
-        if (enabled && lastNas != today) startNasArchive(false);
+    if (!m_nasRunning && (!m_lastNasAttempt.isValid() || m_lastNasAttempt.secsTo(now) >= 3600)) {
+        if (nasEnabled && lastNas != today) startNasArchive(false);
     }
 
-    // 数据库每日完整性检查与备份：与清理同一时段，在维护线程串行执行
-    if (now.time().hour() >= runHour && lastBackup != today && !m_backupRunning) {
+    // 数据库备份每天一次，整库完整性检查（quick_check，现场库约 100 秒）每周一次：
+    // VACUUM INTO 备份要完整读一遍库，读到损坏页同样会失败，日常已能发现问题。在维护线程串行执行
+    if (lastBackup != today && !m_backupRunning) {
         m_backupRunning = true;
         const QString dbPath = DBSchema::defaultDatabasePath();
         const QString backupDir = QFileInfo(dbPath).absolutePath() + QStringLiteral("/backup");
         const bool lowDisk = m_storageLevel >= StorageMonitor::Level::Warn;
         const QString imageRoot = m_archiveDirectory;
-        (void)QtConcurrent::run(&m_maintenancePool, [this, dbPath, backupDir, lowDisk, today, imageRoot]() {
+        const QDate lastCheckDay = QDate::fromString(lastQuickCheck, Qt::ISODate);
+        const bool runQuickCheck = !lastCheckDay.isValid() || lastCheckDay.daysTo(now.date()) >= kQuickCheckIntervalDays
+                                   || lastCheckDay > now.date();
+        (void)QtConcurrent::run(&m_maintenancePool, [this, dbPath, backupDir, lowDisk, today, imageRoot, runQuickCheck]() {
             QSqlDatabase db = getThreadDatabase();
             QString detail;
-            const bool healthy = DatabaseGuard::quickCheck(db, detail);
+            QElapsedTimer timer;
+            timer.start();
+            bool healthy = !runQuickCheck || DatabaseGuard::quickCheck(db, detail);
+            qint64 checkMs = timer.restart();
             QString backupError, backupPath;
             const bool backedUp = healthy && !lowDisk && DatabaseGuard::backup(db, backupDir, 3, backupError, &backupPath);
+            const qint64 backupMs = timer.restart();
+            // 本周不做例行检查时，备份失败（可能读到损坏页）立即补做一次检查，损坏仍能当天发现
+            bool checked = runQuickCheck;
+            if (!checked && !lowDisk && !backedUp) {
+                healthy = DatabaseGuard::quickCheck(db, detail);
+                checkMs = timer.elapsed();
+                checked = true;
+            }
             // 旧库图片路径改存相对路径：只在当天备份成功之后进行，分批执行、可中断续跑（见 ArchiveMaintenance）
             ArchiveMaintenance::ImagePathMigration migration;
             bool migrationRan = false;
@@ -520,6 +641,8 @@ void AppController::runScheduledTasks()
                 }
             }
             QMetaObject::invokeMethod(this, [=]() {
+                if (checked) LOG_INFO("[DB] 完整性检查（quick_check）用时 {} ms", checkMs);
+                if (!lowDisk) LOG_INFO("[DB] 每日备份用时 {} ms", backupMs);
                 if (!keepError.isEmpty())
                     LOG_ERROR("[DB] 保存迁移前备份失败，暂不迁移图片路径: {}", keepError.toStdString());
                 if (migrationRan && !migration.ok)
@@ -539,26 +662,14 @@ void AppController::runScheduledTasks()
                 }
                 if (lowDisk) LOG_WARN("[DB] 存储空间不足，跳过今日数据库备份");
                 else if (!backedUp) { LOG_ERROR("[DB] 数据库备份失败: {}", backupError.toStdString()); return; }
-                else LOG_INFO("[DB] 数据库检查通过，已备份到 {}", backupPath.toStdString());
-                QMutexLocker locker(&m_dbMutex);
-                QSqlDatabase mainDb = QSqlDatabase::database();
-                DBSchema::setConfig(mainDb, "db/lastBackupDate", today);
-            }, Qt::QueuedConnection);
-        });
-    }
-
-    // 周报：上周的报表在本周一 00:10 之后生成一次；与清理共用维护线程，串行执行
-    if (lastReport != lastWeek && now >= QDateTime(thisMonday, QTime(0, 10)) && !m_reportRunning) {
-        m_reportRunning = true;
-        const QDate monday = thisMonday.addDays(-7);
-        (void)QtConcurrent::run(&m_maintenancePool, [this, monday, lastWeek]() {
-            const bool ok = WeeklyReport::generateForWeek(getThreadDatabase(), monday);
-            QMetaObject::invokeMethod(this, [this, ok, lastWeek]() {
-                m_reportRunning = false;
-                if (!ok) return; // 失败时下一分钟重试
-                QMutexLocker locker(&m_dbMutex);
-                QSqlDatabase db = QSqlDatabase::database();
-                DBSchema::setConfig(db, "report/lastWeek", lastWeek);
+                else LOG_INFO("[DB] {}已备份到 {}", checked ? "数据库检查通过，" : "", backupPath.toStdString());
+                {
+                    QMutexLocker locker(&m_dbMutex);
+                    QSqlDatabase mainDb = QSqlDatabase::database();
+                    if (checked) DBSchema::setConfig(mainDb, "db/lastQuickCheckDate", today);
+                    DBSchema::setConfig(mainDb, "db/lastBackupDate", today);
+                }
+                warmQueryCache(QStringLiteral("备份之后"));
             }, Qt::QueuedConnection);
         });
     }

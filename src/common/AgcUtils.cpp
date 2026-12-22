@@ -62,6 +62,13 @@ QString toImageRootRelative(const QString &path, const QString &root)
     return relative;
 }
 
+QString defaultImageRelativePath(const QString &createTime, const QString &imageName)
+{
+    const QString day = createTime.left(10);
+    if (day.size() != 10 || day.at(4) != u'-' || day.at(7) != u'-' || imageName.isEmpty()) return {};
+    return day + u'/' + imageName;
+}
+
 QString imagePathFromRecord(const QString &stored, const QString &root)
 {
     const QString trimmed = stored.trimmed();
@@ -100,6 +107,23 @@ QString formatDateTime(const QDateTime &dateTime)
     }
 
     return dateTime.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
+
+bool wholeDayRange(const QString &startText, const QString &endText, QString &startDay, QString &endDay)
+{
+    startDay.clear();
+    endDay.clear();
+    if (!startText.trimmed().isEmpty()) {
+        const QDateTime start = parseFlexibleDateTime(startText, false);
+        if (!start.isValid() || start.time() != QTime(0, 0, 0)) return false;
+        startDay = start.date().toString(QStringLiteral("yyyy-MM-dd"));
+    }
+    if (!endText.trimmed().isEmpty()) {
+        const QDateTime end = parseFlexibleDateTime(endText, true);
+        if (!end.isValid() || end.time() != QTime(23, 59, 59)) return false;
+        endDay = end.date().toString(QStringLiteral("yyyy-MM-dd"));
+    }
+    return true;
 }
 
 QDateTime parseFlexibleDateTime(const QString &text, bool endOfDay)
