@@ -3,11 +3,13 @@
 
 #include "common/AgcUtils.h"
 #include "common/AppLogger.h"
+#include "data/DbSchema.h"
 #include "ingest/IngestCoordinator.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -187,6 +189,8 @@ QString resolveRecordImage(const QString &imagePath, const QString &imageName,
                            const QString &archiveDir, const QString &sourceDir,
                            const QString &createTime)
 {
+    // image_path 为空（NULL 或空串：图片在默认位置 <图像目录>/<记录日期>/<imagename>）时跳过 1 和 1b，
+    // 第 2 步的第一个候选就是默认位置：命中时只访问这一个文件（目录状态有缓存）。
     // 1. 记录中的实际落盘路径：新记录为相对图像根目录的路径，旧记录为绝对路径（所在目录已不存在时不再访问文件本身）
     const QString recorded = AgcUtils::imagePathFromRecord(imagePath, archiveDir);
     if (!recorded.isEmpty()) {
@@ -210,14 +214,15 @@ QString resolveRecordImage(const QString &imagePath, const QString &imageName,
         }
     }
 
-    // 2. FTP 按接收日期存入的子目录（当前默认存储方式）：按记录日期及前后一天查找，本地之后查 NAS 归档目录
+    // 2. FTP 按接收日期存入的子目录（当前默认存储方式，image_path 为空串的记录就在这里）：
+    //    先查记录当天（本地、NAS），再查前后一天（跨零点接收）
     const QString fileName = QFileInfo(QDir::fromNativeSeparators(imageName.trimmed())).fileName();
     if (!fileName.isEmpty() && at.isValid()) {
-        for (const QString &root : {archiveDir, nasRoot}) {
-            if (root.isEmpty()) continue;
-            for (int offset : {0, -1, 1}) {
-                const QString hit = existingFile(QDir(root).filePath(
-                    at.date().addDays(offset).toString(QStringLiteral("yyyy-MM-dd")) + QLatin1Char('/') + fileName));
+        for (int offset : {0, -1, 1}) {
+            const QString relative = at.date().addDays(offset).toString(QStringLiteral("yyyy-MM-dd")) + QLatin1Char('/') + fileName;
+            for (const QString &root : {archiveDir, nasRoot}) {
+                if (root.isEmpty()) continue;
+                const QString hit = existingFile(QDir(root).filePath(relative));
                 if (!hit.isEmpty()) return hit;
             }
         }
@@ -293,10 +298,15 @@ QVariantList latestRoundImages(const QSqlDatabase &db, const QString &archiveDir
                     const int result = rows.value(2).toInt();
                     if (result == 0) camera.result = 0;
                     camera.wheelIds.prepend(rows.value(1));
-                    camera.wheels.prepend(QStringLiteral("%1 %2 %3mm")
-                                              .arg(WheelIdentity::label(rows.value(1)))
-                                              .arg(result ? QStringLiteral("OK") : QStringLiteral("NG"))
-                                              .arg(rows.value(6).toDouble(), 0, 'f', 1));
+                    // 走行轮（轮位 1～8）没有测量值，只显示判定
+                    camera.wheels.prepend(WheelIdentity::hasMeasurement(rows.value(1))
+                                              ? QStringLiteral("%1 %2 %3mm")
+                                                    .arg(WheelIdentity::label(rows.value(1)))
+                                                    .arg(result ? QStringLiteral("OK") : QStringLiteral("NG"))
+                                                    .arg(rows.value(6).toDouble(), 0, 'f', 1)
+                                              : QStringLiteral("%1 %2")
+                                                    .arg(WheelIdentity::label(rows.value(1)))
+                                                    .arg(result ? QStringLiteral("OK") : QStringLiteral("NG")));
                 }
                 rows.finish();
             }
@@ -346,27 +356,27 @@ QVariantList latestRoundImages(const QSqlDatabase &db, const QString &archiveDir
 RecordFilter buildRecordFilter(const QString &startText, const QString &endText, int rackNumber, const QString &wheelNo)
 {
     RecordFilter filter;
-    filter.where << QStringLiteral("wheel_id BETWEEN 1 AND 16");
+    filter.summarizable = AgcUtils::wholeDayRange(startText, endText, filter.startDay, filter.endDay);
+    filter.addDimension(QStringLiteral("wheel_id BETWEEN 1 AND 16"));
     const QDateTime startTime = AgcUtils::parseFlexibleDateTime(startText.trimmed(), false);
     const QDateTime endTime = AgcUtils::parseFlexibleDateTime(endText.trimmed(), true);
     if (startTime.isValid()) {
         filter.where << QStringLiteral("createtime >= :start");
         filter.binds.append({QStringLiteral(":start"), AgcUtils::formatDateTime(startTime)});
+        ++filter.timeConditions;
     }
     if (endTime.isValid()) {
         filter.where << QStringLiteral("createtime <= :end");
         filter.binds.append({QStringLiteral(":end"), AgcUtils::formatDateTime(endTime)});
+        ++filter.timeConditions;
     }
-    if (rackNumber > 0) {
-        filter.where << QStringLiteral("carrier_id = :rack");
-        filter.binds.append({QStringLiteral(":rack"), rackNumber});
-    }
+    if (rackNumber > 0) filter.addDimension(QStringLiteral("carrier_id = :rack"), QStringLiteral(":rack"), rackNumber);
 
     const QString wheelToken = wheelNo.trimmed();
     if (wheelToken == QStringLiteral("DRIVE")) {
-        filter.where << QStringLiteral("wheel_id BETWEEN 9 AND 16");
+        filter.addDimension(QStringLiteral("wheel_id BETWEEN 9 AND 16"));
     } else if (wheelToken == QStringLiteral("WALK")) {
-        filter.where << QStringLiteral("wheel_id BETWEEN 1 AND 8");
+        filter.addDimension(QStringLiteral("wheel_id BETWEEN 1 AND 8"));
     } else if (wheelToken.contains(',')) {
         QStringList wheelNumbers;
         for (const QString &part : wheelToken.split(',', Qt::SkipEmptyParts)) {
@@ -375,37 +385,93 @@ RecordFilter buildRecordFilter(const QString &startText, const QString &endText,
             if (ok && wheel >= 1 && wheel <= 16) wheelNumbers << QString::number(wheel);
         }
         if (!wheelNumbers.isEmpty())
-            filter.where << QStringLiteral("wheel_id IN (%1)").arg(wheelNumbers.join(','));
+            filter.addDimension(QStringLiteral("wheel_id IN (%1)").arg(wheelNumbers.join(',')));
     } else if (!wheelToken.isEmpty() && wheelToken != QStringLiteral("0")) {
         bool ok = false;
         const int wheel = wheelToken.toInt(&ok);
         if (ok && wheel >= 1 && wheel <= 16) {
-            filter.where << QStringLiteral("wheel_id = :wheel");
-            filter.binds.append({QStringLiteral(":wheel"), wheel});
+            filter.addDimension(QStringLiteral("wheel_id = :wheel"), QStringLiteral(":wheel"), wheel);
         } else {
-            filter.where << QStringLiteral("1 = 0");
+            filter.addDimension(QStringLiteral("1 = 0"));
         }
     }
     return filter;
 }
 
+qint64 countFromDaySummary(const QSqlDatabase &db, const RecordFilter &filter)
+{
+    if (!filter.summarizable || !db.isValid() || !db.isOpen()) return -1;
+    // 调用方直接追加到 where 的条件（未经 addDimension）汇总表无法回答
+    if (filter.where.size() != filter.dimWhere.size() + filter.timeConditions) return -1;
+    QSqlDatabase handle = db;
+    if (!DBSchema::dayCountsReady(handle)) return -1;
+    QStringList where = filter.dimWhere;
+    QVector<QPair<QString, QVariant>> binds = filter.dimBinds;
+    if (!filter.startDay.isEmpty()) {
+        where << QStringLiteral("day >= :sumStart");
+        binds.append({QStringLiteral(":sumStart"), filter.startDay});
+    }
+    if (!filter.endDay.isEmpty()) {
+        where << QStringLiteral("day <= :sumEnd");
+        binds.append({QStringLiteral(":sumEnd"), filter.endDay});
+    }
+    QSqlQuery q(handle);
+    if (!q.prepare(QStringLiteral("SELECT COALESCE(SUM(n), 0) FROM record_day_counts")
+                   + (where.isEmpty() ? QString() : QStringLiteral(" WHERE ") + where.join(QStringLiteral(" AND "))))) {
+        LOG_WARN("按日汇总计数预处理失败，改用明细统计: {}", q.lastError().text().toStdString());
+        return -1;
+    }
+    for (const auto &bind : std::as_const(binds)) q.bindValue(bind.first, bind.second);
+    if (!q.exec() || !q.next()) {
+        LOG_WARN("按日汇总计数失败，改用明细统计: {}", q.lastError().text().toStdString());
+        return -1;
+    }
+    return q.value(0).toLongLong();
+}
+
+QString RecordFilter::cacheKey(const QString &table) const
+{
+    QString key = table + clause();
+    for (const auto &value : binds) key += u'|' + value.first + u'=' + value.second.toString();
+    return key;
+}
+
 bool queryRecordPage(const QSqlDatabase &db, const QString &table, const RecordFilter &filter,
                      int page, int pageSize, const QString &archiveDir, const QString &sourceDir,
-                     int &totalCount, QVector<ImageItem> &items)
+                     int &totalCount, QVector<ImageItem> &items, int knownTotal, PageTiming *timing)
 {
-    QSqlQuery countQuery(db);
-    if (!countQuery.prepare(QStringLiteral("SELECT COUNT(*) FROM ") + table + filter.clause())) {
-        LOG_ERROR("分页查询 COUNT 预处理失败({}): {}", table.toStdString(), countQuery.lastError().text().toStdString());
-        return false;
+    PageTiming localTiming;
+    PageTiming &t = timing ? *timing : localTiming;
+    t = {};
+    QElapsedTimer clock;
+    clock.start();
+    const qint64 summarized = knownTotal < 0 && table == QLatin1String("record") ? countFromDaySummary(db, filter) : -1;
+    if (knownTotal >= 0) {
+        // 翻页：沿用本次查询第一页统计的总数，不再对整个范围 COUNT
+        totalCount = knownTotal;
+        t.counted = false;
+    } else if (summarized >= 0) {
+        // 整天范围、无图片名条件：按日汇总表只读几十页
+        totalCount = static_cast<int>(qMin<qint64>(summarized, std::numeric_limits<int>::max()));
+        t.counted = true;
+        t.summarized = true;
+    } else {
+        QSqlQuery countQuery(db);
+        if (!countQuery.prepare(QStringLiteral("SELECT COUNT(*) FROM ") + table + filter.clause())) {
+            LOG_ERROR("分页查询 COUNT 预处理失败({}): {}", table.toStdString(), countQuery.lastError().text().toStdString());
+            return false;
+        }
+        filter.bind(countQuery);
+        if (!countQuery.exec()) {
+            LOG_ERROR("分页查询统计失败({}): {}", table.toStdString(), countQuery.lastError().text().toStdString());
+            return false;
+        }
+        totalCount = countQuery.next()
+            ? static_cast<int>(qMin<qint64>(countQuery.value(0).toLongLong(), std::numeric_limits<int>::max()))
+            : 0;
+        t.counted = true;
     }
-    filter.bind(countQuery);
-    if (!countQuery.exec()) {
-        LOG_ERROR("分页查询统计失败({}): {}", table.toStdString(), countQuery.lastError().text().toStdString());
-        return false;
-    }
-    totalCount = countQuery.next()
-        ? static_cast<int>(qMin<qint64>(countQuery.value(0).toLongLong(), std::numeric_limits<int>::max()))
-        : 0;
+    t.countMs = clock.restart();
 
     const qint64 offset = static_cast<qint64>(page - 1) * pageSize;
     QSqlQuery dataQuery(db);
@@ -421,8 +487,10 @@ bool queryRecordPage(const QSqlDatabase &db, const QString &table, const RecordF
     filter.bind(dataQuery);
     if (!dataQuery.exec()) {
         LOG_ERROR("分页查询数据执行失败({}): {}", table.toStdString(), dataQuery.lastError().text().toStdString());
+        t.dataMs = clock.elapsed();
         return true; // 保持原行为：数据查询失败时仍返回总数与空页
     }
+    QElapsedTimer resolveClock;
     while (dataQuery.next()) {
         ImageItem item;
         const QString timeText = dataQuery.value(0).toString();
@@ -435,20 +503,26 @@ bool queryRecordPage(const QSqlDatabase &db, const QString &table, const RecordF
         item.cameraId = dataQuery.value(3).toInt();
         item.result = dataQuery.value(4).toInt();
         const QString rawName = dataQuery.value(5).toString().trimmed();
-        // 旧记录没有 min/max/deviation 列值：最小/最大回退到 distance，偏差值保持缺失
-        item.min_value = dataQuery.value(6).toDouble();
-        item.max_value = dataQuery.value(7).toDouble();
-        item.dist_norm = dataQuery.value(8).toDouble();
-        if (!dataQuery.value(9).isNull()) item.deviation = dataQuery.value(9).toDouble();
+        // 旧记录没有 min/max/deviation 列值：最小/最大回退到 distance，偏差值保持缺失。
+        // 走行轮（轮位 1～8）没有测量值（新记录为 NULL，旧记录为 0）：全部保持缺失，界面显示"—"
+        if (WheelIdentity::hasMeasurement(item.wheelId)) {
+            item.min_value = dataQuery.value(6).toDouble();
+            item.max_value = dataQuery.value(7).toDouble();
+            item.dist_norm = dataQuery.value(8).toDouble();
+            if (!dataQuery.value(9).isNull()) item.deviation = dataQuery.value(9).toDouble();
+        }
         item.fileName = QFileInfo(rawName).fileName();
         // resolveRecordImage 只返回已确认存在的路径，无需再次检查
+        resolveClock.start();
         const QString resolvedPath = resolveRecordImage(dataQuery.value(10).toString(), rawName, archiveDir, sourceDir, timeText);
+        t.resolveMs += resolveClock.elapsed();
         if (!resolvedPath.isEmpty()) {
             item.filePath = resolvedPath;
             item.fileUrl = QUrl::fromLocalFile(resolvedPath).toString();
         }
         items.append(item);
     }
+    t.dataMs = qMax<qint64>(0, clock.elapsed() - t.resolveMs);
     if (totalCount == 0 && !items.isEmpty()) totalCount = items.size();
     return true;
 }

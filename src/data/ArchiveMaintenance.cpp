@@ -1,6 +1,7 @@
 #include "data/ArchiveMaintenance.h"
 #include "common/AgcUtils.h"
 #include "common/AppLogger.h"
+#include "common/WheelIdentity.h"
 #include "data/DbSchema.h"
 #include <QDir>
 #include <QDirIterator>
@@ -44,23 +45,85 @@ bool safeFile(const QString &path, const QStringList &roots)
     return false;
 }
 
-// 文件是否仍被记录引用：按实际路径（新记录存相对图像根目录的路径，旧记录及迁移前为绝对路径，两种都查），
-// 或按图片名（仅限尚未关联实际路径的记录）
-bool referenced(QSqlDatabase &db, const QString &path, const QString &relative, const QString &name, bool &ok)
+#ifdef Q_OS_WIN
+constexpr Qt::CaseSensitivity kFileCase = Qt::CaseInsensitive;
+#else
+constexpr Qt::CaseSensitivity kFileCase = Qt::CaseSensitive;
+#endif
+
+// 引用某个文件的记录，其 imagename 只可能是：文件名本身、去掉 FTP 防重名后缀 _vN 的文件名
+// （同名不同内容另存为 a_v2.png，记录仍是 a.png），以及调用方已知的 imagename。再加上各自的全小写、全大写形式
+// （FTP 与 TCP 两边的文件名大小写可能不同，关联时不区分大小写；imagename 索引区分大小写）。
+QStringList candidateNames(const QString &fileName, const QString &knownName)
 {
+    static const QRegularExpression versioned(QStringLiteral("^(.+)_v\\d+(\\.[^./]+)$"));
+    QStringList names;
+    auto add = [&names](const QString &name) {
+        if (name.isEmpty() || name.contains(u'/') || name.contains(u'\\')) return;
+        for (const QString &form : {name, name.toLower(), name.toUpper()})
+            if (!names.contains(form)) names << form;
+    };
+    add(fileName);
+    const auto match = versioned.match(fileName);
+    if (match.hasMatch()) add(match.captured(1) + match.captured(2));
+    add(knownName);
+    return names;
+}
+
+} // namespace
+
+// 文件 path 是否仍被记录引用。不按 image_path 列查找（该列没有索引）：按候选 imagename 走 idx_record_image
+// 取出同名记录，再逐条判断：
+// - image_path 为 NULL（图片未到达）或空串（图片在默认位置）：只要 imagename 相同就视为引用（保守：
+//   不推断日期，宁可留到下次由孤儿清理处理，也不误删）
+// - 其余：image_path 按图像根目录还原后与 path 相同（相对、绝对两种写法；已移到 NAS 的按 NAS 目录的相对路径）
+// anyNameMatch 为真时，与文件同名的记录不论 image_path 指向哪里都算引用（孤儿清理的保守口径）
+bool ArchiveMaintenance::isImageReferenced(QSqlDatabase db, const QString &path, const QString &imageRoot,
+                                           const QString &nasRoot, const QString &knownName,
+                                           bool anyNameMatch, bool &ok)
+{
+    ok = false;
+    const QString file = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    const QString fileName = QFileInfo(file).fileName();
+    const QStringList names = candidateNames(fileName, knownName);
+    if (names.isEmpty()) { ok = true; return false; }
+
+    QStringList relatives;
+    for (const QString &root : {imageRoot, nasRoot}) {
+        if (root.trimmed().isEmpty()) continue;
+        const QString relative = AgcUtils::toImageRootRelative(file, root);
+        if (relative != file) relatives << relative;
+    }
+
+    QStringList marks;
+    for (int i = 0; i < names.size(); ++i) marks << QStringLiteral("?");
     QSqlQuery refs(db);
-    refs.prepare("SELECT 1 FROM record WHERE image_path=:path "
-                 "UNION ALL SELECT 1 FROM record WHERE image_path=:rel "
-                 "UNION ALL SELECT 1 FROM record WHERE imagename=:name AND (image_path IS NULL OR image_path='') "
-                 "LIMIT 1");
-    refs.bindValue(":path", path);
-    refs.bindValue(":rel", relative);
-    refs.bindValue(":name", name);
-    ok = refs.exec();
-    const bool found = ok && refs.next();
+    if (!refs.prepare(QStringLiteral("SELECT imagename, image_path FROM record WHERE imagename IN (%1)")
+                          .arg(marks.join(u',')))) {
+        LOG_ERROR("[CLEANUP] 查询图片引用失败: {}", refs.lastError().text().toStdString());
+        return false;
+    }
+    for (const QString &name : names) refs.addBindValue(name);
+    if (!refs.exec()) {
+        LOG_ERROR("[CLEANUP] 查询图片引用失败: {}", refs.lastError().text().toStdString());
+        return false;
+    }
+    ok = true;
+    bool found = false;
+    while (!found && refs.next()) {
+        const QString stored = QDir::fromNativeSeparators(refs.value(1).toString().trimmed());
+        if (stored.isEmpty()) { found = true; break; }
+        if (anyNameMatch && refs.value(0).toString().compare(fileName, Qt::CaseInsensitive) == 0) { found = true; break; }
+        if (AgcUtils::imagePathFromRecord(stored, imageRoot).compare(file, kFileCase) == 0) { found = true; break; }
+        const QString cleanStored = QDir::cleanPath(stored);
+        for (const QString &relative : std::as_const(relatives))
+            if (cleanStored.compare(relative, kFileCase) == 0) { found = true; break; }
+    }
     refs.finish();
     return found;
 }
+
+namespace {
 
 QString csvField(const QVariant &value)
 {
@@ -94,6 +157,14 @@ public:
         if (!q.exec()) { error = q.lastError().text(); return false; }
         const QSqlRecord columns = q.record();
         const int createIndex = columns.indexOf(QStringLiteral("createtime"));
+        const int wheelIndex = columns.indexOf(QStringLiteral("wheel_id"));
+        // 走行轮（轮位 1～8）没有测量值：这些列留空，不把 0 写成测量值
+        static const QStringList kMeasureColumns = {QStringLiteral("distance"), QStringLiteral("dist_norm"),
+                                                    QStringLiteral("lower_tolerance"), QStringLiteral("min_value"),
+                                                    QStringLiteral("max_value"), QStringLiteral("deviation")};
+        QList<int> measureIndexes;
+        for (const QString &name : kMeasureColumns)
+            if (const int index = columns.indexOf(name); index >= 0) measureIndexes << index;
         QStringList names;
         for (int i = 0; i < columns.count(); ++i) names << columns.fieldName(i);
         const QString header = names.join(u',');
@@ -104,7 +175,9 @@ public:
             if (!file) return false;
             QStringList fields;
             fields.reserve(columns.count());
-            for (int i = 0; i < columns.count(); ++i) fields << csvField(q.value(i));
+            const bool measured = wheelIndex < 0 || WheelIdentity::hasMeasurement(q.value(wheelIndex));
+            for (int i = 0; i < columns.count(); ++i)
+                fields << (measured || !measureIndexes.contains(i) ? csvField(q.value(i)) : QString());
             const QByteArray line = (fields.join(u',') + QStringLiteral("\r\n")).toUtf8();
             if (file->write(line) != line.size()) { error = file->errorString(); return false; }
             ++rows;
@@ -178,30 +251,36 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
     // 扫描期间主线程只要写入一批 TCP 数据，随后的首条写语句就会因读快照过期立即返回
     // "database is locked"（busy_timeout 不生效），整轮清理中止，数据越积越多。
     // 扫描与删除之间新到的记录不受影响：删除语句只删 cutoff 之前的记录，文件删除前还会再查引用。
+    // 组键：image_path 为空（NULL 未到达 / 空串默认位置）时为默认相对路径 <createtime 日期>/<imagename>，
+    // 否则为 image_path。同时按 imagename 分组，删除时可走 imagename 索引（image_path 没有索引）
     QSqlQuery select(db);
-    select.prepare("SELECT COALESCE(NULLIF(image_path,''), imagename) AS image_key, "
-                   "MAX(image_path IS NOT NULL AND image_path<>'') FROM record GROUP BY image_key "
-                   "HAVING COUNT(*)=COUNT(datetime(createtime)) AND MAX(datetime(createtime)) < datetime(:cutoff) LIMIT 500");
+    select.prepare(QStringLiteral(
+        "SELECT imagename, COALESCE(NULLIF(image_path,''), substr(createtime,1,10) || '/' || imagename) AS image_key, "
+        "MAX(image_path IS NOT NULL AND image_path<>'') FROM record GROUP BY imagename, image_key "
+        "HAVING COUNT(*)=COUNT(datetime(createtime)) AND MAX(datetime(createtime)) < datetime(:cutoff) LIMIT 500"));
     select.bindValue(":cutoff", cutoffText);
     if (!select.exec()) { error = select.lastError().text(); return false; }
-    QStringList keys;
-    QSet<QString> pathKeys; // 来自 image_path 列（实际落盘路径）的组
-    while (select.next()) {
-        keys.append(select.value(0).toString());
-        if (select.value(1).toInt()) pathKeys.insert(keys.last());
-    }
+    struct Key { QString name; QString key; bool explicitPath; };
+    QList<Key> keys;
+    while (select.next())
+        keys.append({select.value(0).toString(), select.value(1).toString(), select.value(2).toInt() != 0});
     select.finish();
     s.selected = keys.size();
 
     // 路径安全检查要访问文件系统，同样放在写事务之前，缩短持有写锁的时间（主线程入库会等这把锁）
-    struct Group { QString key; QString path; bool safe; };
+    struct Group { QString name; QString key; QString path; bool safe; };
     QList<Group> groups;
     groups.reserve(keys.size());
-    for (const auto &key : keys) {
-        const bool pathKey = pathKeys.contains(key);
-        // image_path 可能是相对图像根目录的路径（新记录）或绝对路径（旧记录），统一转为绝对路径
-        QString path = pathKey ? AgcUtils::imagePathFromRecord(key, archiveRoot)
-                               : QDir::cleanPath(QDir(archiveRoot).absoluteFilePath(key));
+    for (const auto &entry : std::as_const(keys)) {
+        const QString &key = entry.key;
+        // image_path 可能是相对图像根目录的路径（新记录）或绝对路径（旧记录），统一转为绝对路径；
+        // 默认位置的组键本身就是相对路径
+        QString path = AgcUtils::imagePathFromRecord(key, archiveRoot);
+        // 旧版平铺存放、从未关联路径的记录：日期目录下没有时按图像根目录下的文件名
+        if (!entry.explicitPath && !QFileInfo::exists(path)) {
+            const QString flat = QDir::cleanPath(QDir(archiveRoot).absoluteFilePath(entry.name));
+            if (QFileInfo::exists(flat)) path = flat;
+        }
         // 本地已不存在：可能已按日期目录移到 NAS，按相同相对路径在 NAS 上删除
         if (!nasRoot.isEmpty() && !QFileInfo::exists(path)) {
             const QString relative = AgcUtils::toImageRootRelative(path, archiveRoot);
@@ -211,7 +290,7 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
             }
         }
         if (QFileInfo::exists(path + ".cv-pending")) continue; // 上传提交中，下轮再处理
-        groups.append({key, path, !key.isEmpty() && safeFile(path, roots)});
+        groups.append({entry.name, key, path, !key.isEmpty() && safeFile(path, roots)});
     }
 
     // BEGIN IMMEDIATE 先拿写锁（受 busy_timeout 等待），之后的写入不会再因快照过期失败
@@ -222,7 +301,7 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
 
     RecordCsvArchive archive(csvArchiveDir);
     const QString groupWhere = QStringLiteral(
-        "(image_path=:key OR (imagename=:key AND (image_path IS NULL OR image_path=''))) "
+        "imagename=:name AND COALESCE(NULLIF(image_path,''), substr(createtime,1,10) || '/' || imagename)=:key "
         "AND datetime(createtime)<datetime(:cutoff)");
     QSqlQuery queue(db);
     queue.prepare("INSERT OR IGNORE INTO cleanup_files(path,imagename) VALUES(:path,:name)");
@@ -230,7 +309,7 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
     erase.prepare(QStringLiteral("DELETE FROM record WHERE ") + groupWhere);
     for (const Group &group : std::as_const(groups)) {
         if (group.safe) {
-            queue.bindValue(":path", group.path); queue.bindValue(":name", group.key);
+            queue.bindValue(":path", group.path); queue.bindValue(":name", group.name);
             if (!queue.exec()) return fail(queue.lastError().text());
         } else {
             // 路径不在图像根目录内（历史数据中的绝对路径、../ 或非图片名）：保留文件，但必须删除记录，
@@ -241,11 +320,12 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
         }
         if (archive.enabled()) {
             QString archiveError;
-            if (!archive.append(db, groupWhere, {{QStringLiteral(":key"), group.key}, {QStringLiteral(":cutoff"), cutoffText}},
+            if (!archive.append(db, groupWhere, {{QStringLiteral(":name"), group.name}, {QStringLiteral(":key"), group.key},
+                                                 {QStringLiteral(":cutoff"), cutoffText}},
                                 s.recordsArchived, archiveError))
                 return fail(QStringLiteral("归档过期记录失败，本轮未删除: %1").arg(archiveError));
         }
-        erase.bindValue(":key", group.key); erase.bindValue(":cutoff", cutoffText);
+        erase.bindValue(":name", group.name); erase.bindValue(":key", group.key); erase.bindValue(":cutoff", cutoffText);
         if (!erase.exec()) return fail(erase.lastError().text());
         s.recordsDeleted += erase.numRowsAffected();
     }
@@ -284,9 +364,7 @@ bool ArchiveMaintenance::cleanup(QSqlDatabase db, const QString &archiveRoot,
         const auto &path = file.first;
         if (!safeFile(path, roots) || QFileInfo::exists(path + ".cv-pending")) { success = false; continue; }
         bool refsOk = false;
-        QString relative = AgcUtils::toImageRootRelative(path, archiveRoot);
-        if (relative == path && !nasRoot.isEmpty()) relative = AgcUtils::toImageRootRelative(path, nasRoot);
-        const bool isReferenced = referenced(db, path, relative, file.second, refsOk);
+        const bool isReferenced = isImageReferenced(db, path, archiveRoot, nasRoot, file.second, false, refsOk);
         if (!refsOk) { success = false; continue; }
         if (!isReferenced && QFileInfo::exists(path) && !QFile::remove(path)) { success = false; continue; }
         finished << path;
@@ -356,17 +434,11 @@ int ArchiveMaintenance::sweepOrphans(QSqlDatabase db, const QStringList &managed
                 if (info.fileName().startsWith('.') || !AgcUtils::isImageFile(path)) continue;
                 if (info.lastModified() >= olderThan || QFileInfo::exists(path + ".cv-pending")) continue;
                 if (!safeFile(path, {root})) continue;
-                // 按实际路径或文件名任一被引用都保留（文件名匹配比清理更保守，覆盖未关联路径的历史记录）
-                QSqlQuery refs(db);
-                refs.prepare("SELECT 1 FROM record WHERE image_path=:path UNION ALL "
-                             "SELECT 1 FROM record WHERE image_path=:rel UNION ALL "
-                             "SELECT 1 FROM record WHERE imagename=:name LIMIT 1");
-                refs.bindValue(":path", path);
-                refs.bindValue(":rel", AgcUtils::toImageRootRelative(path, root));
-                refs.bindValue(":name", info.fileName());
-                if (!refs.exec()) { error = refs.lastError().text(); return deleted; }
-                const bool used = refs.next();
-                refs.finish();
+                // 按实际路径或文件名任一被引用都保留（文件名匹配比清理更保守，覆盖未关联路径的历史记录；
+                // image_path 为空的记录一律视为引用同名文件）。全部经 imagename 索引查找
+                bool refsOk = false;
+                const bool used = isImageReferenced(db, path, root, QString(), QString(), true, refsOk);
+                if (!refsOk) { error = QStringLiteral("查询图片引用失败"); return deleted; }
                 if (used) continue;
                 if (QFile::remove(path)) {
                     ++deleted;

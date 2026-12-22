@@ -204,7 +204,7 @@ private slots:
         }
         QVERIFY(q.exec("DROP TRIGGER fail_second"));
         QVERIFY(ImageIngest::recordBatch(db, batch, error));
-        QVERIFY(q.exec("SELECT COUNT(*) FROM record WHERE batch_id='BATCH_ROLLBACK_TEST'"));
+        QVERIFY(q.exec("SELECT COUNT(*) FROM record WHERE carrier_id=1"));
         QVERIFY(q.next());
         QCOMPARE(q.value(0).toInt(), 2);
     }
@@ -298,7 +298,7 @@ private slots:
         QVERIFY2(ImageIngest::recordBatch(db, batch, error, QString(), &duplicate), qPrintable(error));
         QVERIFY(duplicate);
         QSqlQuery q(db);
-        QVERIFY(q.exec("SELECT COUNT(*) FROM record WHERE batch_id='batch-idempotent'"));
+        QVERIFY(q.exec("SELECT COUNT(*) FROM record WHERE carrier_id=2"));
         QVERIFY(q.next());
         QCOMPARE(q.value(0).toInt(), 1);
 
@@ -535,7 +535,7 @@ private slots:
         QCOMPARE(ImageIngest::linkRecordImage(db, "LATE.png", root + "/2026-11-16/late_v2.png",
                                               QDateTime::currentDateTime().addSecs(-3600), error, root), 1);
         QSqlQuery q(db);
-        QVERIFY(q.exec("SELECT imagename, image_path FROM record WHERE batch_id='batch-relative' ORDER BY wheel_id"));
+        QVERIFY(q.exec("SELECT imagename, image_path FROM record WHERE carrier_id=3 ORDER BY wheel_id"));
         QStringList stored;
         while (q.next()) stored << q.value(0).toString() + "=" + q.value(1).toString();
         QCOMPARE(stored, QStringList({"in.png=2026-11-16/in.png", "out.png=/elsewhere/out.png",
@@ -546,7 +546,7 @@ private slots:
         const QString day = "2025-01-01";
         QVERIFY(QDir().mkpath(dir.filePath(day)));
         const QString expired = dir.filePath(day + "/expired_v2.png");
-        const QString shared = dir.filePath(day + "/shared.png");
+        const QString shared = dir.filePath(day + "/shared_v3.png");
         QVERIFY(makeImage(expired)); QVERIFY(makeImage(shared));
         QSqlQuery q(db);
         q.prepare("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename,image_path) VALUES(:t,1,1,:w,1,:n,:p)");
@@ -555,9 +555,9 @@ private slots:
         };
         // 过期且只被相对路径引用：记录与文件一起删除
         QVERIFY(add("2025-01-01 00:00:00", 1, "expired.png", day + "/expired_v2.png"));
-        // 同一文件：过期记录存绝对路径（迁移前），新记录存相对路径，文件必须保留
-        QVERIFY(add("2025-01-01 00:00:00", 2, "old-name.png", QDir::cleanPath(shared)));
-        QVERIFY(add(AgcUtils::formatDateTime(QDateTime::currentDateTime()), 3, "new-name.png", day + "/shared.png"));
+        // 同一文件（同名不同内容另存的 _v3）：过期记录存绝对路径（迁移前），新记录存相对路径，文件必须保留
+        QVERIFY(add("2025-01-01 00:00:00", 2, "shared.png", QDir::cleanPath(shared)));
+        QVERIFY(add(AgcUtils::formatDateTime(QDateTime::currentDateTime()), 3, "SHARED.PNG", day + "/shared_v3.png"));
         q.finish();
         int removed = 0; bool more = false; QString error;
         QVERIFY2(ArchiveMaintenance::cleanup(db, dir.path(), {dir.path()},
@@ -567,7 +567,7 @@ private slots:
         QCOMPARE(removed, 1);
         QVERIFY(q.exec("SELECT COUNT(*) FROM cleanup_files")); QVERIFY(q.next()); QCOMPARE(q.value(0).toInt(), 0);
 
-        // 孤儿清理：文件名与 imagename 不同，只靠相对 image_path 认出引用
+        // 孤儿清理：文件名与 imagename 不同（_v3、大小写），按去掉后缀的 imagename 找到记录、再靠相对 image_path 认出引用
         QFile f(shared);
         QVERIFY(f.open(QIODevice::ReadWrite) && f.setFileTime(QDateTime::currentDateTime().addDays(-200), QFileDevice::FileModificationTime));
         f.close();
@@ -645,6 +645,274 @@ private slots:
         QVERIFY(!QFile::exists(nas + "/" + oldDay + "/a.png"));
         QVERIFY(QFile::exists(nas + "/" + oldDay + "/cam1/b.png"));
     }
+    // 图片在默认位置 <图像目录>/<记录日期>/<imagename> 时 image_path 只存空串；图片未到达为 NULL，到达后补写一次
+    void defaultImagePathStoredEmptyAndLinkedOnce() {
+        QTemporaryDir dir;
+        const QString root = QDir::cleanPath(dir.path());
+        const QDateTime now = QDateTime::currentDateTime();
+        const QString day = now.date().toString("yyyy-MM-dd");
+        QCOMPARE(AgcUtils::defaultImageRelativePath("2026-11-16 08:00:00", "a.png"), QString("2026-11-16/a.png"));
+        QVERIFY(AgcUtils::defaultImageRelativePath("bad", "a.png").isEmpty());
+
+        ImageIngest::BatchData batch;
+        batch.carrierId = 4;
+        batch.timestamp = now;
+        ImageIngest::WheelItem atDefault;
+        atDefault.wheelId = 9; atDefault.cameraId = 5; atDefault.result = 1;
+        atDefault.imageName = "def.png"; atDefault.imagePath = root + "/" + day + "/def.png";
+        ImageIngest::WheelItem otherDay = atDefault; // 跨零点接收：落在另一天的目录，保留实际路径
+        otherDay.wheelId = 10; otherDay.imageName = "late.png"; otherDay.imagePath = root + "/2020-01-01/late.png";
+        ImageIngest::WheelItem waiting = atDefault; // 图片尚未到达
+        waiting.wheelId = 11; waiting.imageName = "wait.png"; waiting.imagePath.clear();
+        ImageIngest::WheelItem waitingDefault = waiting;
+        waitingDefault.wheelId = 12; waitingDefault.imageName = "wait2.png";
+        batch.wheels = {atDefault, otherDay, waiting, waitingDefault};
+        QString error;
+        QVERIFY2(ImageIngest::recordBatch(db, batch, error, root), qPrintable(error));
+
+        // 记录先到：图片落在默认位置时只写空串；_v2（同名不同内容）落盘的写实际路径
+        const QDateTime since = now.addSecs(-3600);
+        QCOMPARE(ImageIngest::linkRecordImage(db, "WAIT2.png", root + "/" + day + "/wait2.png", since, error, root), 1);
+        QCOMPARE(ImageIngest::linkRecordImage(db, "wait.png", root + "/" + day + "/wait_v2.png", since, error, root), 1);
+        // 已关联（空串）的记录不会再被同名新图覆盖
+        QCOMPARE(ImageIngest::linkRecordImage(db, "def.png", root + "/" + day + "/def_v2.png", since, error, root), 0);
+        QCOMPARE(ImageIngest::linkRecordImage(db, "wait2.png", root + "/" + day + "/wait2_v3.png", since, error, root), 0);
+
+        QSqlQuery q(db);
+        QVERIFY(q.exec("SELECT imagename, COALESCE(image_path, '<null>'), batch_id FROM record WHERE carrier_id=4 ORDER BY wheel_id"));
+        QStringList stored;
+        while (q.next()) {
+            stored << q.value(0).toString() + "=" + q.value(1).toString();
+            QCOMPARE(q.value(2).toString(), QString());
+        }
+        QCOMPARE(stored, QStringList({"def.png=", "late.png=2020-01-01/late.png", "wait.png=" + day + "/wait_v2.png",
+                                      "wait2.png="}));
+
+        // 图片名大小写与记录不同：不当作默认位置，保留实际路径
+        QCOMPARE(ImageIngest::storedImagePath(root + "/" + day + "/DEF.png", root, now.toString("yyyy-MM-dd HH:mm:ss"), "def.png"),
+                 QVariant(day + "/DEF.png"));
+        QVERIFY(ImageIngest::storedImagePath(QString(), root, now.toString("yyyy-MM-dd HH:mm:ss"), "def.png").isNull());
+    }
+    // 孤儿清理与过期清理：image_path 为 NULL（未关联）或空串（默认位置）的记录，其同名图片永远视为被引用
+    void filesOfRecordsWithEmptyImagePathAreNeverOrphans() {
+        QTemporaryDir dir;
+        const QString root = QDir::cleanPath(dir.path());
+        const QDateTime old = QDateTime::currentDateTime().addDays(-200);
+        const QString oldDay = old.date().toString("yyyy-MM-dd");
+        QVERIFY(QDir().mkpath(root + "/" + oldDay));
+        auto makeOld = [&](const QString &rel) {
+            const QString path = root + "/" + rel;
+            if (!makeImage(path)) return false;
+            QFile f(path);
+            return f.open(QIODevice::ReadWrite) && f.setFileTime(old, QFileDevice::FileModificationTime);
+        };
+        for (const char *name : {"empty.png", "null.png", "other_day.png", "orphan.png", "Mixed.PNG"})
+            QVERIFY(makeOld(oldDay + "/" + name));
+        QSqlQuery q(db);
+        q.prepare("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename,image_path) VALUES(:t,1,1,:w,1,:n,:p)");
+        auto add = [&](const QString &time, int wheel, const QString &name, const QVariant &path) {
+            q.bindValue(":t", time); q.bindValue(":w", wheel); q.bindValue(":n", name); q.bindValue(":p", path); return q.exec();
+        };
+        const QString recent = AgcUtils::formatDateTime(QDateTime::currentDateTime());
+        QVERIFY(add(recent, 1, "empty.png", QVariant()));
+        QVERIFY(add(recent, 2, "null.png", QVariant()));
+        QVERIFY(add(recent, 3, "other_day.png", QVariant()));  // 记录日期与文件所在日期不同，也保守保留
+        QVERIFY(add(recent, 4, "mixed.png", QVariant()));      // 文件名大小写不同：按小写形式找到记录
+        q.finish();
+        QSqlQuery update(db); // q 保留上面 prepare 的 INSERT，下面还要用
+        QVERIFY(update.exec("UPDATE record SET image_path='' WHERE imagename IN ('empty.png','other_day.png')"));
+        QString error;
+        QCOMPARE(ArchiveMaintenance::sweepOrphans(db, {root}, QDateTime::currentDateTime().addDays(-97), 100, error), 1);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(!QFile::exists(root + "/" + oldDay + "/orphan.png"));
+        for (const char *kept : {"empty.png", "null.png", "other_day.png", "Mixed.PNG"})
+            QVERIFY2(QFile::exists(root + "/" + oldDay + "/" + kept), kept);
+
+        // 过期清理：空串记录的图片按 <记录日期>/<imagename> 删除；同名的未过期 NULL 记录仍引用时保留文件
+        QVERIFY(QDir().mkpath(root + "/2025-01-01"));
+        QVERIFY(makeOld("2025-01-01/expired.png")); // 新文件受保护，不按过期删除
+        QVERIFY(makeOld("2025-01-01/still.png"));
+        QVERIFY(add("2025-01-01 08:00:00", 5, "expired.png", QVariant()));
+        QVERIFY(add("2025-01-01 08:00:00", 6, "still.png", QVariant()));
+        QVERIFY(add(recent, 7, "still.png", QVariant()));
+        q.finish();
+        QVERIFY(update.exec("UPDATE record SET image_path='' WHERE createtime < '2026-01-01'"));
+        int removed = 0; bool more = false;
+        ArchiveMaintenance::CleanupStats stats;
+        QVERIFY2(ArchiveMaintenance::cleanup(db, root, {root}, QDateTime::fromString("2026-01-01T00:00:00", Qt::ISODate),
+                                             removed, more, error, &stats), qPrintable(error));
+        QCOMPARE(removed, 1);
+        QCOMPARE(stats.recordsDeleted, 2);
+        QVERIFY(!QFile::exists(root + "/2025-01-01/expired.png"));
+        QVERIFY(QFile::exists(root + "/2025-01-01/still.png"));
+        QVERIFY(update.exec("SELECT COUNT(*) FROM record WHERE createtime < '2026-01-01'")); QVERIFY(update.next());
+        QCOMPARE(update.value(0).toInt(), 0);
+    }
+    // 旧库的图片路径索引在升级时删除；按图片找记录（清理、孤儿检查）走 imagename 索引
+    void imagePathIndexDroppedAndLookupsUseImagenameIndex() {
+        QSqlQuery q(db);
+        QVERIFY(q.exec("CREATE INDEX idx_record_image_path ON record(image_path)"));
+        QVERIFY(DBSchema::ensureAllTables(db));
+        QVERIFY(q.exec("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_record_image_path'"));
+        QVERIFY(!q.next());
+        q.finish();
+        const auto plan = [&](const QString &sql) {
+            QSqlQuery explain(db);
+            if (!explain.exec("EXPLAIN QUERY PLAN " + sql)) return explain.lastError().text();
+            QStringList details;
+            while (explain.next()) details << explain.value(3).toString();
+            return details.join(" | ");
+        };
+        for (const QString &sql : {
+                 QString("SELECT imagename, image_path FROM record WHERE imagename IN ('a.png','A.PNG','a_v2.png')"),
+                 QString("DELETE FROM record WHERE imagename='a.png' AND COALESCE(NULLIF(image_path,''), "
+                         "substr(createtime,1,10) || '/' || imagename)='2025-01-01/a.png' "
+                         "AND datetime(createtime)<datetime('2026-01-01 00:00:00')")}) {
+            const QString detail = plan(sql);
+            QVERIFY2(detail.contains("idx_record_image"), qPrintable(sql + " -> " + detail));
+        }
+        // 记录先到时的路径补写只扫最近的时间范围
+        const QString link = plan("UPDATE record SET image_path='x' WHERE createtime >= '2026-12-01 00:00:00' "
+                                  "AND imagename = 'a.png' COLLATE NOCASE AND image_path IS NULL");
+        QVERIFY2(!link.contains("SCAN record"), qPrintable(link));
+    }
+    // 过期记录归档 CSV：走行轮（轮位 1～8）的测量列留空，不把 0 写成测量值
+    void cleanupCsvLeavesWalkWheelMeasurementsBlank() {
+        QTemporaryDir dir; QTemporaryDir archiveDir;
+        QSqlQuery q(db);
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,distance,dist_norm,imagename) "
+                       "VALUES('2026-05-20 08:00:00',7,1,3,0,0,0,'walk.png')"));
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,distance,dist_norm,imagename,min_value,max_value,deviation) "
+                       "VALUES('2026-05-20 08:00:01',7,5,9,1,118.5,120,'drive.png',118.5,121.25,1.25)"));
+        int removed; bool more; QString error; ArchiveMaintenance::CleanupStats stats;
+        QVERIFY2(ArchiveMaintenance::cleanup(db, dir.path(), {dir.path()}, QDateTime::fromString("2026-06-07T00:00:00", Qt::ISODate),
+                                             removed, more, error, &stats, archiveDir.path()), qPrintable(error));
+        QCOMPARE(stats.recordsArchived, 2);
+        QFile csv(QDir(archiveDir.path()).filePath("record_2026-05.csv"));
+        QVERIFY(csv.open(QIODevice::ReadOnly));
+        const QList<QByteArray> lines = csv.readAll().split('\n');
+        QVERIFY(lines.size() >= 3);
+        const QList<QByteArray> header = lines.at(0).trimmed().split(',');
+        auto field = [&](const QByteArray &line, const char *column) {
+            return line.trimmed().split(',').value(header.indexOf(QByteArray(column)));
+        };
+        const QByteArray walk = lines.at(1).contains("walk.png") ? lines.at(1) : lines.at(2);
+        const QByteArray drive = lines.at(1).contains("drive.png") ? lines.at(1) : lines.at(2);
+        for (const char *column : {"distance", "dist_norm", "lower_tolerance", "min_value", "max_value", "deviation"})
+            QVERIFY2(field(walk, column).isEmpty(), column);
+        QCOMPARE(field(walk, "result"), QByteArray("0"));
+        QCOMPARE(field(drive, "max_value"), QByteArray("121.25"));
+        QCOMPARE(field(drive, "distance"), QByteArray("118.5"));
+    }
+    // 设置页数据库卡片：总数取计数表，最早/最晚时间各一次索引端点查找
+    void databaseInfoCountsFromCountTable() {
+        QSqlQuery q(db);
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES"
+                       "('2026-03-01 08:00:00',1,1,1,1,'a.png'),('2026-03-05 08:00:00',2,1,9,0,'b.png'),"
+                       "('2026-02-01 08:00:00',3,1,2,1,'c.png')"));
+        QVERIFY(q.exec("DELETE FROM record WHERE imagename='a.png'"));
+        const QVariantMap info = DatabaseGuard::databaseInfo(db, ":memory:", QString());
+        QVERIFY(info.value("ok").toBool());
+        QCOMPARE(info.value("recordCount").toLongLong(), qint64(2));
+        QCOMPARE(info.value("oldestRecord").toString(), QString("2026-02-01 08:00:00"));
+        QCOMPARE(info.value("newestRecord").toString(), QString("2026-03-05 08:00:00"));
+    }
+    // 按日汇总表与明细逐组一致（两个方向的差集都为空）
+    static int dayCountsMismatch(QSqlDatabase &db) {
+        QSqlQuery q(db);
+        const QString detail = "SELECT substr(createtime,1,10),carrier_id,wheel_id,IFNULL(result,-1),COUNT(*) FROM record GROUP BY 1,2,3,4";
+        const QString summary = "SELECT day,carrier_id,wheel_id,result,n FROM record_day_counts";
+        if (!q.exec("SELECT (SELECT COUNT(*) FROM (" + summary + " EXCEPT " + detail + ")) + "
+                    "(SELECT COUNT(*) FROM (" + detail + " EXCEPT " + summary + "))") || !q.next())
+            return -1;
+        return q.value(0).toInt();
+    }
+    void dayCountsStayEqualToCountAfterInsertDeleteCleanupAndUpdate() {
+        QVERIFY(DBSchema::dayCountsReady(db)); // 新库建表即完成
+        QSqlQuery q(db);
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES"
+                       "('2026-05-01 08:00:00',1,1,1,1,'a.png'),('2026-05-01 09:00:00',1,1,1,1,'b.png'),"
+                       "('2026-05-01 23:59:59',1,1,9,0,'c.png'),('2026-05-02 00:00:00',2,1,9,1,'d.png'),"
+                       "('2026-06-10 08:00:00',3,1,16,0,'e.png'),('2026-06-10 08:00:01',3,1,16,0,'f.png')"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("SELECT n FROM record_day_counts WHERE day='2026-05-01' AND carrier_id=1 AND wheel_id=1 AND result=1"));
+        QVERIFY(q.next()); QCOMPARE(q.value(0).toInt(), 2);
+        QVERIFY(q.exec("DELETE FROM record WHERE imagename='a.png'"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("DELETE FROM record WHERE imagename='c.png'"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("SELECT COUNT(*) FROM record_day_counts WHERE n <= 0")); QVERIFY(q.next());
+        QCOMPARE(q.value(0).toInt(), 0); // 减到 0 的组删除，不留空行
+        QVERIFY(q.exec("UPDATE record SET result=1 WHERE imagename='e.png'"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("UPDATE record SET result=0 WHERE imagename='d.png'"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("UPDATE record SET createtime='2026-06-11 07:00:00', carrier_id=4 WHERE imagename='f.png'"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("UPDATE record SET image_path='' WHERE imagename='b.png'")); // 非计数列不影响
+        QCOMPARE(dayCountsMismatch(db), 0);
+
+        // 过期清理按批删除记录
+        QTemporaryDir dir;
+        int removed = 0; bool more = false; QString error;
+        QVERIFY2(ArchiveMaintenance::cleanup(db, dir.path(), {dir.path()},
+                                             QDateTime::fromString("2026-06-01T00:00:00", Qt::ISODate), removed, more, error),
+                 qPrintable(error));
+        QCOMPARE(removed, 2);
+        QCOMPARE(dayCountsMismatch(db), 0);
+        QVERIFY(q.exec("SELECT COUNT(*) FROM record_day_counts WHERE day < '2026-06-01'")); QVERIFY(q.next());
+        QCOMPARE(q.value(0).toInt(), 0);
+
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES"
+                       "('2026-06-12 10:00:00',5,1,2,0,'g.png')"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+    }
+    void dayCountsBackfillForExistingDatabase() {
+        QSqlQuery q(db);
+        // 旧库：已有记录，还没有汇总表
+        QVERIFY(q.exec("DROP TRIGGER trg_record_day_counts_insert"));
+        QVERIFY(q.exec("DROP TRIGGER trg_record_day_counts_delete"));
+        QVERIFY(q.exec("DROP TRIGGER trg_record_day_counts_update"));
+        QVERIFY(q.exec("DROP TABLE record_day_counts"));
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES"
+                       "('2026-04-01 08:00:00',1,1,1,1,'a.png'),('2026-04-01 09:00:00',1,1,1,1,'b.png'),"
+                       "('2026-04-03 10:00:00',2,1,10,0,'c.png'),('2026-04-07 11:00:00',3,1,12,1,'d.png')"));
+        QVERIFY(DBSchema::ensureAllTables(db));
+        QVERIFY(!DBSchema::dayCountsReady(db));
+        QVERIFY(q.exec("SELECT COUNT(*) FROM record_day_counts")); QVERIFY(q.next());
+        QCOMPARE(q.value(0).toInt(), 0); // 升级时不改写、不扫描旧记录
+
+        // 回填前的新写入、删除由触发器维护；回填重算这些天时结果仍正确
+        QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES"
+                       "('2026-04-03 12:00:00',2,1,10,0,'e.png'),('2026-04-09 12:00:00',4,1,9,1,'f.png')"));
+        QVERIFY(q.exec("DELETE FROM record WHERE imagename='a.png'"));
+
+        // 退出标志已置位：不处理任何一天，下次继续
+        std::atomic_bool stop{true};
+        DBSchema::DayCountsBackfill result = DBSchema::backfillDayCounts(db, &stop, 0);
+        QVERIFY(result.ok); QVERIFY(!result.done); QCOMPARE(result.days, 0);
+        QVERIFY(!DBSchema::dayCountsReady(db));
+
+        result = DBSchema::backfillDayCounts(db, nullptr, 0);
+        QVERIFY2(result.ok, qPrintable(result.error));
+        QVERIFY(result.done);
+        QCOMPARE(result.days, 4);
+        QVERIFY(DBSchema::dayCountsReady(db));
+        QCOMPARE(dayCountsMismatch(db), 0);
+
+        // 断点续做：从记录的进度日重算是幂等的
+        QVERIFY(DBSchema::setConfig(db, DBSchema::kDayCountsReadyKey, "0"));
+        QVERIFY(DBSchema::setConfig(db, DBSchema::kDayCountsProgressKey, "2026-04-03"));
+        result = DBSchema::backfillDayCounts(db, nullptr, 0);
+        QVERIFY(result.ok && result.done);
+        QCOMPARE(result.days, 3);
+        QCOMPARE(dayCountsMismatch(db), 0);
+
+        // 之后的变化仍由触发器维护
+        QVERIFY(q.exec("UPDATE record SET result=0 WHERE imagename='b.png'"));
+        QVERIFY(q.exec("DELETE FROM record WHERE imagename='c.png'"));
+        QCOMPARE(dayCountsMismatch(db), 0);
+    }
     void imagePathMigrationIsBatchedResumableAndScoped() {
         QTemporaryDir dir;
         const QString root = QDir::cleanPath(dir.path());
@@ -695,7 +963,7 @@ private slots:
         QVERIFY(makeOld("orphan.png"));
         QVERIFY(makeOld("sub/orphan_v2.png"));
         QVERIFY(makeOld("by_name.png"));
-        QVERIFY(makeOld("by_path.png"));
+        QVERIFY(makeOld("by_path_v2.png"));
         QVERIFY(makeOld("pending.png"));
         QFile marker(dir.filePath("pending.png.cv-pending")); QVERIFY(marker.open(QIODevice::WriteOnly)); marker.close();
         QVERIFY(makeImage(dir.filePath("fresh.png")));
@@ -707,8 +975,8 @@ private slots:
         QVERIFY(makeOld(oldDay + "/dated_orphan.png"));
         QSqlQuery q(db);
         QVERIFY(q.exec("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename) VALUES('2026-01-01 00:00:00',1,1,1,1,'by_name.png')"));
-        q.prepare("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename,image_path) VALUES('2026-01-01 00:00:00',1,1,2,1,'other.png',:p)");
-        q.bindValue(":p", QFileInfo(dir.filePath("by_path.png")).canonicalFilePath()); QVERIFY(q.exec());
+        q.prepare("INSERT INTO record(createtime,carrier_id,camera_id,wheel_id,result,imagename,image_path) VALUES('2026-01-01 00:00:00',1,1,2,1,'by_path.png',:p)");
+        q.bindValue(":p", QFileInfo(dir.filePath("by_path_v2.png")).canonicalFilePath()); QVERIFY(q.exec());
         QString error;
         const int deleted = ArchiveMaintenance::sweepOrphans(db, {dir.path(), dir.path()}, QDateTime::currentDateTime().addDays(-97), 100, error);
         QCOMPARE(deleted, 3);
@@ -716,7 +984,7 @@ private slots:
         QVERIFY(!QFile::exists(dir.filePath("sub/orphan_v2.png")));
         QVERIFY(!QFile::exists(dir.filePath(oldDay + "/dated_orphan.png")));
         QVERIFY(QFile::exists(dir.filePath(recentDay + "/skipped.png")));
-        for (const char *kept : {"by_name.png", "by_path.png", "pending.png", "fresh.png"})
+        for (const char *kept : {"by_name.png", "by_path_v2.png", "pending.png", "fresh.png"})
             QVERIFY2(QFile::exists(dir.filePath(kept)), kept);
         QVERIFY(QDir(dir.filePath("sub")).exists());
     }
@@ -1103,23 +1371,43 @@ private slots:
         wheel.result = 1; // OK
         wheel.imageName = "20260905_120000_w1.png";
         batch.wheels.append(wheel);
+        // 驱动轮（轮位 9～16）带测量值
+        wheel.wheelId = 9;
+        wheel.cameraId = 5;
+        wheel.imageName = "20260905_120000_w9.png";
+        batch.wheels.append(wheel);
 
         QString error;
         QVERIFY(ImageIngest::recordBatch(db, batch, error));
 
         QSqlQuery q(db);
         QVERIFY(q.exec("SELECT carrier_id, wheel_id, distance, dist_norm, min_value, max_value, deviation, result, batch_id "
-                       "FROM record WHERE imagename = '20260905_120000_w1.png'"));
+                       "FROM record WHERE imagename = '20260905_120000_w9.png'"));
         QVERIFY(q.next());
         QCOMPARE(q.value(0).toInt(), 1);
-        QCOMPARE(q.value(1).toInt(), 1);
+        QCOMPARE(q.value(1).toInt(), 9);
         QCOMPARE(q.value(2).toDouble(), 12.5); // distance 保留为最小实测值
         QCOMPARE(q.value(3).toDouble(), 10.0); // dist_norm 为基准值
         QCOMPARE(q.value(4).toDouble(), 12.5);
         QCOMPARE(q.value(5).toDouble(), 13.25);
         QCOMPARE(q.value(6).toDouble(), 3.25);
         QCOMPARE(q.value(7).toInt(), 1);
-        QCOMPARE(q.value(8).toString(), QString("BATCH_1_2026-09-05 12:00:00"));
+        // batch_id 恒为 imagename 前缀，不再写入
+        QVERIFY(!q.value(8).isNull());
+        QCOMPARE(q.value(8).toString(), QString());
+
+        // 走行轮（轮位 1～8）只存判定：测量列为 0（NOT NULL 列）或 NULL，不存客户端发来的值
+        QVERIFY(q.exec("SELECT distance, dist_norm, lower_tolerance, min_value, max_value, deviation, result, batch_id "
+                       "FROM record WHERE imagename = '20260905_120000_w1.png'"));
+        QVERIFY(q.next());
+        QCOMPARE(q.value(0).toDouble(), 0.0);
+        QCOMPARE(q.value(1).toDouble(), 0.0);
+        QCOMPARE(q.value(2).toDouble(), 0.0);
+        QVERIFY(q.value(3).isNull());
+        QVERIFY(q.value(4).isNull());
+        QVERIFY(q.value(5).isNull());
+        QCOMPARE(q.value(6).toInt(), 1);
+        QCOMPARE(q.value(7).toString(), QString());
 
         // batch_id 从不作为查询条件，不再建索引
         QVERIFY(q.exec("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_record_batch'"));

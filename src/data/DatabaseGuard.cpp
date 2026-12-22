@@ -320,13 +320,22 @@ QVariantMap databaseInfo(QSqlDatabase &db, const QString &dbPath, const QString 
     out.insert(QStringLiteral("autoVacuum"), info.autoVacuum == 2 ? QStringLiteral("incremental")
                                              : info.autoVacuum == 1 ? QStringLiteral("full") : QStringLiteral("none"));
 
-    // COUNT 走覆盖索引，MIN/MAX 走时间索引两端，库很大时也只需几百毫秒
+    // 总数取触发器维护的计数表（最多 800 行），不对整表 COUNT（现场 176 万行冷缓存约 6 秒）；
+    // 计数表不存在（极旧的库）时才回退到 COUNT。最早、最晚时间各做一次时间索引端点查找
     QSqlQuery q(db);
-    if (q.exec(QStringLiteral("SELECT COUNT(*), MIN(createtime), MAX(createtime) FROM record")) && q.next()) {
+    out.insert(QStringLiteral("oldestRecord"), QString());
+    out.insert(QStringLiteral("newestRecord"), QString());
+    if (q.exec(QStringLiteral("SELECT COALESCE(SUM(total), 0) FROM carrier_wheel_counts")) && q.next()) {
         out.insert(QStringLiteral("recordCount"), q.value(0).toLongLong());
-        out.insert(QStringLiteral("oldestRecord"), q.value(1).toString());
-        out.insert(QStringLiteral("newestRecord"), q.value(2).toString());
+    } else if (q.exec(QStringLiteral("SELECT COUNT(*) FROM record")) && q.next()) {
+        out.insert(QStringLiteral("recordCount"), q.value(0).toLongLong());
     }
+    q.finish();
+    if (q.exec(QStringLiteral("SELECT createtime FROM record ORDER BY createtime ASC LIMIT 1")) && q.next())
+        out.insert(QStringLiteral("oldestRecord"), q.value(0).toString());
+    q.finish();
+    if (q.exec(QStringLiteral("SELECT createtime FROM record ORDER BY createtime DESC LIMIT 1")) && q.next())
+        out.insert(QStringLiteral("newestRecord"), q.value(0).toString());
     q.finish();
     if (q.exec(QStringLiteral("SELECT COUNT(*) FROM record WHERE createtime >= datetime('now','localtime','-1 day')")) && q.next())
         out.insert(QStringLiteral("recordsLastDay"), q.value(0).toLongLong());

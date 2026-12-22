@@ -1,6 +1,7 @@
 #include "ingest/ImageIngest.h"
 #include "common/AgcUtils.h"
 #include "common/AppLogger.h"
+#include "common/WheelIdentity.h"
 #include <QFileInfo>
 #include <QFile>
 #include <QSaveFile>
@@ -253,6 +254,16 @@ bool parseBatchJson(const QJsonObject &obj, BatchData &out, QString &error, cons
     return true;
 }
 
+QVariant storedImagePath(const QString &absolutePath, const QString &imageRoot,
+                         const QString &createTime, const QString &imageName)
+{
+    if (absolutePath.isEmpty()) return QVariant(); // 图片尚未到达
+    const QString relative = AgcUtils::toImageRootRelative(absolutePath, imageRoot);
+    const QString fallback = AgcUtils::defaultImageRelativePath(createTime, imageName);
+    if (!fallback.isEmpty() && relative == fallback) return QString(""); // 默认位置：存空串，读取时按日期与 imagename 还原
+    return relative;
+}
+
 bool recordBatch(QSqlDatabase db, const BatchData &batch, QString &error, const QString &imageRoot, bool *duplicate)
 {
     if (duplicate) *duplicate = false;
@@ -317,17 +328,28 @@ bool recordBatch(QSqlDatabase db, const BatchData &batch, QString &error, const 
         q.bindValue(QStringLiteral(":camera"), wheel.cameraId);
         q.bindValue(QStringLiteral(":wheel"), wheel.wheelId);
         q.bindValue(QStringLiteral(":result"), wheel.result);
-        // distance 保留为最小实测值，供旧的读取方（热力图文字等）继续使用
-        q.bindValue(QStringLiteral(":dist"), wheel.minValue);
-        q.bindValue(QStringLiteral(":norm"), wheel.baseValue);
-        q.bindValue(QStringLiteral(":tol"), wheel.lowerTolerance);
-        q.bindValue(QStringLiteral(":min"), wheel.minValue);
-        q.bindValue(QStringLiteral(":max"), wheel.maxValue);
-        q.bindValue(QStringLiteral(":dev"), std::isfinite(wheel.deviation) ? QVariant(wheel.deviation) : QVariant());
+        if (WheelIdentity::hasMeasurement(wheel.wheelId)) {
+            // distance 保留为最小实测值，供旧的读取方（热力图文字等）继续使用
+            q.bindValue(QStringLiteral(":dist"), wheel.minValue);
+            q.bindValue(QStringLiteral(":norm"), wheel.baseValue);
+            q.bindValue(QStringLiteral(":tol"), wheel.lowerTolerance);
+            q.bindValue(QStringLiteral(":min"), wheel.minValue);
+            q.bindValue(QStringLiteral(":max"), wheel.maxValue);
+            q.bindValue(QStringLiteral(":dev"), std::isfinite(wheel.deviation) ? QVariant(wheel.deviation) : QVariant());
+        } else {
+            // 走行轮（轮位 1～8）只做缺陷判定：只存 OK/NG。distance、dist_norm、lower_tolerance 是 NOT NULL 列，存整数 0
+            // （SQLite 对整数 0 不占数据字节，与 NULL 一样小）；最小/最大/偏差存 NULL。读取方一律按无测量值处理
+            q.bindValue(QStringLiteral(":dist"), 0);
+            q.bindValue(QStringLiteral(":norm"), 0);
+            q.bindValue(QStringLiteral(":tol"), 0);
+            q.bindValue(QStringLiteral(":min"), QVariant());
+            q.bindValue(QStringLiteral(":max"), QVariant());
+            q.bindValue(QStringLiteral(":dev"), QVariant());
+        }
         q.bindValue(QStringLiteral(":image"), wheel.imageName);
-        q.bindValue(QStringLiteral(":batch"), batch.batchId);
-        q.bindValue(QStringLiteral(":path"), wheel.imagePath.isEmpty()
-            ? QVariant() : QVariant(AgcUtils::toImageRootRelative(wheel.imagePath, imageRoot)));
+        // batch_id 恒为 imagename 的前缀，从不作为查询条件：不再写入（存空串），只保留列以兼容旧库
+        q.bindValue(QStringLiteral(":batch"), QString(""));
+        q.bindValue(QStringLiteral(":path"), storedImagePath(wheel.imagePath, imageRoot, timeText, wheel.imageName));
 
         if (!q.exec()) {
             error = q.lastError().text();
@@ -349,13 +371,13 @@ int linkRecordImage(QSqlDatabase db, const QString &imageName, const QString &ab
                     const QDateTime &since, QString &error, const QString &imageRoot)
 {
     QSqlQuery update(db);
+    // 只补写尚未关联的记录（image_path 为 NULL）。空串表示已关联且图片在默认位置，不能再被同名新图
+    // （如 _v2）覆盖。图片就在记录日期的默认目录、文件名与 imagename 完全相同时只写空串，不存路径。
+    // imagename 按 NOCASE 比较用不上 imagename 索引，SQLite 走 createtime 索引，只扫最近 1 小时的记录
     update.prepare(QStringLiteral(
-        "UPDATE record SET image_path = :path "
-        "WHERE createtime >= :since AND imagename = :name COLLATE NOCASE "
-        // 写成 COALESCE 表达式而不是 "image_path IS NULL OR image_path = ''"：后者会让 SQLite 改走
-        // image_path 索引，逐行扫描全部未关联图片的历史记录（升级前的记录全部为空），
-        // 记录越多越慢，且在主线程上每收到一张图执行一次。表达式形式只走最近 1 小时的时间索引
-        "AND COALESCE(image_path, '') = ''"));
+        "UPDATE record SET image_path = "
+        "CASE WHEN substr(createtime, 1, 10) || '/' || imagename = :path THEN '' ELSE :path END "
+        "WHERE createtime >= :since AND imagename = :name COLLATE NOCASE AND image_path IS NULL"));
     update.bindValue(QStringLiteral(":path"), AgcUtils::toImageRootRelative(absolutePath, imageRoot));
     update.bindValue(QStringLiteral(":since"), AgcUtils::formatDateTime(since));
     update.bindValue(QStringLiteral(":name"), imageName);

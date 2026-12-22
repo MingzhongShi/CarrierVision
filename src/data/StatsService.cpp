@@ -19,15 +19,70 @@
 
 namespace {
 
-QString boundText(const QString &text, bool endOfDay)
-{
-    const QDateTime time = AgcUtils::parseFlexibleDateTime(text, endOfDay);
-    return time.isValid() ? AgcUtils::formatDateTime(time) : text;
-}
-
 bool usable(const QSqlDatabase &db)
 {
     return db.isValid() && db.isOpen();
+}
+
+// 计数来源：时间条件是整天边界且按日汇总表已回填完成时读 record_day_counts（每行带条数 n），
+// 否则读 record 明细（每行计 1）。两表的 carrier_id / wheel_id / result 列同名，其余条件原样复用；
+// 汇总表把 NULL 结果记为 -1，与明细里“既不是 1 也不是 0”的处理一致。
+struct CountSource {
+    QString table = QStringLiteral("record");
+    QString weight = QStringLiteral("1"); // SUM(CASE ... THEN weight ...) 的单行权重
+    QString count = QStringLiteral("COUNT(*)");
+    QStringList where;
+    QVector<QPair<QString, QVariant>> binds;
+    bool summary = false;
+
+    void bind(QSqlQuery &q) const
+    {
+        for (const auto &b : binds) q.bindValue(b.first, b.second);
+    }
+};
+
+CountSource countSource(const QSqlDatabase &db, const QString &start, const QString &end)
+{
+    CountSource source;
+    QString startDay;
+    QString endDay;
+    QSqlDatabase handle = db;
+    if (AgcUtils::wholeDayRange(start, end, startDay, endDay) && DBSchema::dayCountsReady(handle)) {
+        source.table = QStringLiteral("record_day_counts");
+        source.weight = QStringLiteral("n");
+        source.count = QStringLiteral("SUM(n)");
+        source.summary = true;
+        if (!startDay.isEmpty()) {
+            source.where << QStringLiteral("day >= :start");
+            source.binds.append({QStringLiteral(":start"), startDay});
+        }
+        if (!endDay.isEmpty()) {
+            source.where << QStringLiteral("day <= :end");
+            source.binds.append({QStringLiteral(":end"), endDay});
+        }
+        return source;
+    }
+    const QDateTime from = AgcUtils::parseFlexibleDateTime(start, false);
+    const QDateTime to = AgcUtils::parseFlexibleDateTime(end, true);
+    if (from.isValid() || start.trimmed().isEmpty()) {
+        if (from.isValid()) {
+            source.where << QStringLiteral("createtime >= :start");
+            source.binds.append({QStringLiteral(":start"), AgcUtils::formatDateTime(from)});
+        }
+    } else {
+        source.where << QStringLiteral("createtime >= :start");
+        source.binds.append({QStringLiteral(":start"), start});
+    }
+    if (to.isValid() || end.trimmed().isEmpty()) {
+        if (to.isValid()) {
+            source.where << QStringLiteral("createtime <= :end");
+            source.binds.append({QStringLiteral(":end"), AgcUtils::formatDateTime(to)});
+        }
+    } else {
+        source.where << QStringLiteral("createtime <= :end");
+        source.binds.append({QStringLiteral(":end"), end});
+    }
+    return source;
 }
 
 } // namespace
@@ -40,18 +95,13 @@ QVariantList wheelGroupRackStats(const QSqlDatabase &db, const QString &startDat
     QVariantList out;
     if (!usable(db)) return out;
 
+    CountSource source = countSource(db, startDate, endDate);
+    source.where << QStringLiteral("wheel_id BETWEEN :low AND :high");
     QSqlQuery q(db);
-    q.prepare(R"(
-        SELECT carrier_id,
-               SUM(CASE WHEN result = 1 THEN 1 ELSE 0 END),
-               SUM(CASE WHEN result = 0 THEN 1 ELSE 0 END)
-        FROM record
-        WHERE createtime >= :start AND createtime <= :end
-          AND wheel_id BETWEEN :low AND :high
-        GROUP BY carrier_id
-    )");
-    q.bindValue(":start", boundText(startDate, false));
-    q.bindValue(":end", boundText(endDate, true));
+    q.prepare(QStringLiteral("SELECT carrier_id, SUM(CASE WHEN result = 1 THEN %1 ELSE 0 END), "
+                             "SUM(CASE WHEN result = 0 THEN %1 ELSE 0 END) FROM %2 WHERE %3 GROUP BY carrier_id")
+                  .arg(source.weight, source.table, source.where.join(QStringLiteral(" AND "))));
+    source.bind(q);
     q.bindValue(":low", wheelLow);
     q.bindValue(":high", wheelHigh);
     if (!q.exec()) {
@@ -354,14 +404,12 @@ QVariantList wheelRackResultStats(const QSqlDatabase &db, const QString &startDa
 
     QVector<int> counts(50, 0);
     const bool isOk = resultType.compare(QStringLiteral("OK"), Qt::CaseInsensitive) == 0;
+    CountSource source = countSource(db, startDate, endDate);
+    source.where << QStringLiteral("wheel_id = :wheel AND result = :result");
     QSqlQuery q(db);
-    q.prepare(QStringLiteral(
-        "SELECT carrier_id, COUNT(*) FROM record "
-        "WHERE createtime >= :start AND createtime <= :end "
-        "AND wheel_id = :wheel AND result = :result "
-        "GROUP BY carrier_id"));
-    q.bindValue(QStringLiteral(":start"), boundText(startDate, false));
-    q.bindValue(QStringLiteral(":end"), boundText(endDate, true));
+    q.prepare(QStringLiteral("SELECT carrier_id, %1 FROM %2 WHERE %3 GROUP BY carrier_id")
+                  .arg(source.count, source.table, source.where.join(QStringLiteral(" AND "))));
+    source.bind(q);
     q.bindValue(QStringLiteral(":wheel"), wheelNumber);
     q.bindValue(QStringLiteral(":result"), isOk ? 1 : 0);
 
@@ -396,18 +444,14 @@ QVariantList rackWheelResultStats(const QSqlDatabase &db, const QString &startDa
     const int firstWheel = wheelType == 0 ? 9 : 1; // 0 驱动轮 9～16，1 走行轮 1～8
 
     QVector<int> slotCounts(8, 0);
+    CountSource source = countSource(db, startDate, endDate);
+    source.where << QStringLiteral("carrier_id = :rack AND result = :result AND wheel_id BETWEEN :low AND :high");
     QSqlQuery query(db);
-    query.prepare(QStringLiteral(
-        "SELECT wheel_id, COUNT(*) FROM record "
-        "WHERE carrier_id = :rack "
-        "AND result = :result "
-        "AND createtime >= :start AND createtime <= :end "
-        "AND wheel_id BETWEEN :low AND :high "
-        "GROUP BY wheel_id"));
+    query.prepare(QStringLiteral("SELECT wheel_id, %1 FROM %2 WHERE %3 GROUP BY wheel_id")
+                      .arg(source.count, source.table, source.where.join(QStringLiteral(" AND "))));
+    source.bind(query);
     query.bindValue(QStringLiteral(":rack"), rackNumber);
     query.bindValue(QStringLiteral(":result"), isOk ? 1 : 0);
-    query.bindValue(QStringLiteral(":start"), boundText(startDate, false));
-    query.bindValue(QStringLiteral(":end"), boundText(endDate, true));
     query.bindValue(QStringLiteral(":low"), firstWheel);
     query.bindValue(QStringLiteral(":high"), firstWheel + 7);
 
@@ -435,9 +479,6 @@ QVariantList rackWheelResultStats(const QSqlDatabase &db, const QString &startDa
 QVariantList gearSum(const QSqlDatabase &db, const QString &startDate, const QString &endDate,
                      const QString &rackno, const QVariantList &selectedTurns)
 {
-    // Build date bounds
-    QDateTime startTime = AgcUtils::parseFlexibleDateTime(startDate, false);
-    QDateTime endTime = AgcUtils::parseFlexibleDateTime(endDate, true);
     const QString rackTrimmed = rackno.trimmed();
     bool rackOk = false;
     const int rackValue = rackTrimmed.toInt(&rackOk);
@@ -472,28 +513,24 @@ QVariantList gearSum(const QSqlDatabase &db, const QString &startDate, const QSt
 
     if (db.isValid() && db.isOpen()) {
         QSqlQuery q(db);
-        QString sql = QStringLiteral("SELECT wheel_id, result, COUNT(*) as c FROM record");
-        QStringList where{QStringLiteral("wheel_id BETWEEN 1 AND 16")};
-        if (startTime.isValid()) where << "createtime >= :start";
-        if (endTime.isValid()) where << "createtime <= :end";
-        if (filterByRack) where << "carrier_id = :rack";
-        if (!wheelList.isEmpty()) where << QStringLiteral("wheel_id IN (%1)").arg(wheelList.join(","));
-        if (!where.isEmpty()) sql += " WHERE " + where.join(" AND ");
-        sql += " GROUP BY wheel_id, result";
+        CountSource source = countSource(db, startDate, endDate);
+        source.where << QStringLiteral("wheel_id BETWEEN 1 AND 16");
+        if (filterByRack) source.where << QStringLiteral("carrier_id = :rack");
+        if (!wheelList.isEmpty()) source.where << QStringLiteral("wheel_id IN (%1)").arg(wheelList.join(","));
+        const QString sql = QStringLiteral("SELECT wheel_id, result, %1 AS c FROM %2 WHERE %3 GROUP BY wheel_id, result")
+                                .arg(source.count, source.table, source.where.join(QStringLiteral(" AND ")));
 
         if (!q.prepare(sql)) {
             LOG_ERROR("gearSum SQL 预处理失败: {}", q.lastError().text().toStdString());
         } else {
-            if (startTime.isValid()) q.bindValue(":start", AgcUtils::formatDateTime(startTime));
-            if (endTime.isValid()) q.bindValue(":end", AgcUtils::formatDateTime(endTime));
+            source.bind(q);
             if (filterByRack) q.bindValue(":rack", rackValue);
 
             // Log final SQL and parameters for debugging
-            QString debugSql = sql;
-            LOG_DEBUG("gearSum SQL: {}", debugSql.toStdString());
+            LOG_DEBUG("gearSum SQL: {}", sql.toStdString());
             QStringList paramLog;
-            if (startTime.isValid()) paramLog << QStringLiteral(":start=%1").arg(AgcUtils::formatDateTime(startTime));
-            if (endTime.isValid()) paramLog << QStringLiteral(":end=%1").arg(AgcUtils::formatDateTime(endTime));
+            for (const auto &b : std::as_const(source.binds))
+                paramLog << QStringLiteral("%1=%2").arg(b.first, b.second.toString());
             if (filterByRack) paramLog << QStringLiteral(":rack=%1").arg(rackValue);
             else paramLog << QStringLiteral(":rack=ALL");
             if (!wheelList.isEmpty()) paramLog << QStringLiteral("wheels=%1").arg(wheelList.join(","));
