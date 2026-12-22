@@ -18,60 +18,20 @@ namespace SearchService {
 struct RecordFilter {
     QStringList where;
     QVector<QPair<QString, QVariant>> binds;
-    // 按日汇总表（record_day_counts）能否回答本条件的计数：时间为整天边界，其余条件只涉及
-    // carrier_id / wheel_id / result（两表列名相同，条件原样复用）。加图片名等其他条件时置为 false
-    bool summarizable = false;
-    QString startDay; // yyyy-MM-dd，空串表示不限
-    QString endDay;
-    int timeConditions = 0; // where 中 createtime 条件的个数（由汇总表的 day 条件代替）
-    QStringList dimWhere;
-    QVector<QPair<QString, QVariant>> dimBinds;
-    // 同时加到明细条件与汇总条件（只能用 carrier_id / wheel_id / result 列）
-    void addDimension(const QString &condition, const QString &name = QString(), const QVariant &value = QVariant())
-    {
-        where << condition;
-        dimWhere << condition;
-        if (!name.isEmpty()) {
-            binds.append({name, value});
-            dimBinds.append({name, value});
-        }
-    }
-    // 只加到明细条件（汇总表无法回答）
-    void addDetailOnly(const QString &condition, const QString &name, const QVariant &value)
-    {
-        where << condition;
-        binds.append({name, value});
-        summarizable = false;
-    }
 
     QString clause() const { return QStringLiteral(" WHERE ") + where.join(QStringLiteral(" AND ")); }
     void bind(QSqlQuery &query) const
     {
         for (const auto &value : binds) query.bindValue(value.first, value.second);
     }
-    // 过滤条件的唯一键（表名 + 条件 + 绑定值），用于缓存总数
-    QString cacheKey(const QString &table) const;
-};
-
-// 分页查询各阶段耗时（毫秒）：COUNT、数据查询（不含图片查找）、图片路径查找
-struct PageTiming {
-    bool counted = false;
-    bool summarized = false; // 总数来自按日汇总表
-    qint64 countMs = 0;
-    qint64 dataMs = 0;
-    qint64 resolveMs = 0;
 };
 
 RecordFilter buildRecordFilter(const QString &startText, const QString &endText, int rackNumber, const QString &wheelNo);
 
-// 按日汇总表统计 filter 命中的 record 条数；汇总表未回填完成或条件不可汇总时返回 -1
-qint64 countFromDaySummary(const QSqlDatabase &db, const RecordFilter &filter);
-
-// 按 filter 查询 table（record / alertrecord，列结构相同）的一页并统计总数；COUNT 失败时返回 false。
-// knownTotal >= 0 时不执行 COUNT，直接用它作为总数（同一查询翻页）。timing 非空时返回各阶段耗时
+// 按 filter 查询 table（record / alertrecord，列结构相同）的一页并统计总数；COUNT 失败时返回 false
 bool queryRecordPage(const QSqlDatabase &db, const QString &table, const RecordFilter &filter,
                      int page, int pageSize, const QString &archiveDir, const QString &sourceDir,
-                     int &totalCount, QVector<ImageItem> &items, int knownTotal = -1, PageTiming *timing = nullptr);
+                     int &totalCount, QVector<ImageItem> &items);
 
 // 报警轮位汇总、单幅去重原图分页和批量人工处置。所有请求均强制有效日期范围。
 // kind: racks / groups / image / handled / falseAlarm；page 为从 1 开始的图像页号。

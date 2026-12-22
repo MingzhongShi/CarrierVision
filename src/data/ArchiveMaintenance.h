@@ -15,7 +15,7 @@ struct CleanupStats {
 };
 
 // Deletes only DB-referenced, expired image files. Never deletes a directory.
-// 记录按 imagename 与实际落盘路径分组（image_path 为空时为默认位置 <createtime 日期>/<imagename>）；路径不安全的组只删除记录，保证每轮都有进展。
+// 记录按实际落盘路径 image_path 分组（为空时按 imagename）；路径不安全的组只删除记录，保证每轮都有进展。
 // nasRoot 非空时，本地已不存在、已移到 NAS 归档目录的图片按相同的相对路径在 nasRoot 下删除
 // （nasRoot 需同时列入 managedRoots 才允许删除其中的文件）。
 bool cleanup(QSqlDatabase db, const QString &archiveRoot, const QStringList &managedRoots,
@@ -27,12 +27,6 @@ bool cleanup(QSqlDatabase db, const QString &archiveRoot, const QStringList &man
 // （UTF-8 带 BOM，Excel 可直接打开）。列取 record 表当前全部列；表结构变化导致表头不同时
 // 写入 record_yyyy-MM_2.csv 等新文件，不改动旧文件。返回某月应写入的文件路径。
 QString archiveFileFor(const QString &csvArchiveDir, const QString &month, const QString &header);
-
-// 文件是否仍被记录引用（只经 imagename 索引查找，不依赖 image_path 索引）。image_path 为 NULL 或空串的同名记录
-// 一律视为引用；其余按 image_path（相对 imageRoot、绝对或相对 nasRoot）与 path 比较。knownName 为已知的 imagename，
-// anyNameMatch 为真时与文件同名的记录不论 image_path 都算引用。ok 为假表示查询失败（此时按引用处理）
-bool isImageReferenced(QSqlDatabase db, const QString &path, const QString &imageRoot, const QString &nasRoot,
-                       const QString &knownName, bool anyNameMatch, bool &ok);
 
 // 删除图像根目录下修改时间早于 olderThan、且没有任何记录引用的图片（孤儿文件）。
 // 每次最多删除 maxFiles 个；返回删除数量。不删除目录、隐藏文件与仍有 .cv-pending 标记的文件。

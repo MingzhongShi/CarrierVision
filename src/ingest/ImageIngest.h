@@ -48,16 +48,11 @@ bool parseBatchJson(const QJsonObject &obj, BatchData &out, QString &error, cons
 // strippedPath 非空时报告是否去掉了路径部分（由调用方汇总记录告警）
 // 文件名超过 AgcUtils::kMaxImageNameLength 时同样拒绝
 QString normalizeImageName(const QString &raw, QString &error, bool *strippedPath = nullptr);
-// record.image_path 的写法：图片未到达为 NULL；在默认位置 <imageRoot>/<createTime 的日期>/<imageName> 为空串
-// （读取时按日期与 imagename 还原，不存路径）；其余为相对图像根目录的路径（根目录之外为绝对路径）
-QVariant storedImagePath(const QString &absolutePath, const QString &imageRoot,
-                         const QString &createTime, const QString &imageName);
 // imageRoot 非空时，图像根目录内的 imagePath 以相对路径入库（见 AgcUtils::toImageRootRelative）
 // duplicate 非空时报告本批是否为已入库 requestId 的重发（返回 true 但未写入任何记录）
 bool recordBatch(QSqlDatabase db, const BatchData &batch, QString &error, const QString &imageRoot = QString(),
                  bool *duplicate = nullptr);
-// 记录先于图片到达时补写实际落盘路径：只匹配 since 之后、尚未关联（image_path 为 NULL）的同名记录（不区分大小写），
-// 默认位置写空串（见 storedImagePath）。
+// 记录先于图片到达时补写实际落盘路径：只匹配 since 之后、尚未关联的同名记录（不区分大小写）。
 // 返回补写的行数，失败返回 -1 并给出原因
 int linkRecordImage(QSqlDatabase db, const QString &imageName, const QString &absolutePath,
                     const QDateTime &since, QString &error, const QString &imageRoot = QString());
