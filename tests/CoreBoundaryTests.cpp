@@ -728,6 +728,48 @@ private slots:
         SearchService::clearImageLookupCache();
     }
 
+    void nasImageRootResolvesClientSubfolderRecords()
+    {
+        // 视觉端上传自带 images/ 子目录：记录存 images/yyyy-MM-dd/x.png（相对图像目录）。
+        // 本地或转存到 NAS（NAS/images/yyyy-MM-dd/x.png）后都能按相对路径找到
+        SearchService::clearImageLookupCache();
+        QTemporaryDir local, nas;
+        QVERIFY(local.isValid() && nas.isValid());
+        auto touch = [](const QString &path) {
+            QDir().mkpath(QFileInfo(path).absolutePath());
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write("x") == 1;
+        };
+        const QString rel = QStringLiteral("images/2026-11-01/x.png");
+        const QString time = QStringLiteral("2026-11-01 08:00:00");
+        QVERIFY(touch(local.filePath(rel)));
+        QCOMPARE(SearchService::resolveRecordImage(rel, QStringLiteral("x.png"), local.path(), QString(), time),
+                 QFileInfo(local.filePath(rel)).absoluteFilePath());
+        // 移到 NAS 之后
+        QVERIFY(QFile::rename(local.filePath(rel), nas.filePath(QStringLiteral("x-tmp.png"))));
+        QVERIFY(touch(nas.filePath(rel)));
+        QVERIFY(QFile::remove(nas.filePath(QStringLiteral("x-tmp.png"))));
+        SearchService::setNasImageRoot(nas.path());
+        QCOMPARE(SearchService::resolveRecordImage(rel, QStringLiteral("x.png"), local.path(), QString(), time),
+                 QFileInfo(nas.filePath(rel)).absoluteFilePath());
+
+        // 图像目录曾误设为 <本地>/images 期间存下的图：文件在 <本地>/images/images/yyyy-MM-dd，
+        // 记录仍是 images/yyyy-MM-dd/y.png（相对当时的目录）。目录改回 <本地> 后按记录找不到；
+        // 把 <本地>/images/images 下的日期文件夹挪到 <本地>/images 下后即可找到
+        const QString relY = QStringLiteral("images/2026-12-20/y.png");
+        const QString timeY = QStringLiteral("2026-12-20 08:00:00");
+        QVERIFY(touch(local.filePath(QStringLiteral("images/") + relY)));
+        SearchService::clearImageLookupCache();
+        QVERIFY(SearchService::resolveRecordImage(relY, QStringLiteral("y.png"), local.path(), QString(), timeY).isEmpty());
+        QVERIFY(QDir().rename(local.filePath(QStringLiteral("images/images/2026-12-20")),
+                              local.filePath(QStringLiteral("images/2026-12-20"))));
+        SearchService::clearImageLookupCache();
+        QCOMPARE(SearchService::resolveRecordImage(relY, QStringLiteral("y.png"), local.path(), QString(), timeY),
+                 QFileInfo(local.filePath(relY)).absoluteFilePath());
+        SearchService::setNasImageRoot(QString());
+        SearchService::clearImageLookupCache();
+    }
+
     void wheelCountsFollowInsertsDeletesAndMigration()
     {
         // 计数表随插入、删除维护；旧库（没有计数表）升级时按现有记录补全
