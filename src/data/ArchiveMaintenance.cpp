@@ -577,16 +577,26 @@ ArchiveMaintenance::NasMoveStats ArchiveMaintenance::moveExpiredDaysToNas(
     }
 
     static const QRegularExpression dayDir(QStringLiteral("^\\d{4}-\\d{2}-\\d{2}$"));
+    // 日期目录可能不在图像目录的第一层：客户端上传时自带子目录（如 images/yyyy-MM-dd/），
+    // 落盘为 <图像目录>/images/yyyy-MM-dd。向下找两层子目录，不进入日期目录本身；相对路径原样搬到 NAS
+    constexpr int kMaxParentDepth = 2;
     QList<QPair<QDate, QString>> days;
-    QDirIterator dirs(localRoot, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-    while (dirs.hasNext()) {
-        const QString path = dirs.next();
-        const QString name = dirs.fileName();
-        if (!dayDir.match(name).hasMatch()) continue;
-        const QDate day = QDate::fromString(name, QStringLiteral("yyyy-MM-dd"));
-        if (!day.isValid() || day >= moveBefore) continue;
-        if (skipBefore.isValid() && day < skipBefore) continue;
-        days.append({day, path});
+    QList<QPair<QString, int>> parents{{localRoot, 0}};
+    while (!parents.isEmpty()) {
+        const auto [parent, depth] = parents.takeFirst();
+        QDirIterator dirs(parent, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+        while (dirs.hasNext()) {
+            const QString path = dirs.next();
+            const QString name = dirs.fileName();
+            if (!dayDir.match(name).hasMatch()) {
+                if (depth < kMaxParentDepth && !name.startsWith(u'.')) parents.append({path, depth + 1});
+                continue;
+            }
+            const QDate day = QDate::fromString(name, QStringLiteral("yyyy-MM-dd"));
+            if (!day.isValid() || day >= moveBefore) continue;
+            if (skipBefore.isValid() && day < skipBefore) continue;
+            days.append({day, path});
+        }
     }
     std::sort(days.begin(), days.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 
@@ -632,7 +642,7 @@ ArchiveMaintenance::NasMoveStats ArchiveMaintenance::moveExpiredDaysToNas(
         }
         if (removeEmptyDirs(day.second)) {
             ++result.days;
-            LOG_INFO("[NAS] 日期目录已全部移到 NAS: {}", day.first.toString(Qt::ISODate).toStdString());
+            LOG_INFO("[NAS] 日期目录已全部移到 NAS: {}", localDir.relativeFilePath(day.second).toStdString());
         }
     }
     if (result.failed > 0 || result.conflicts > 0) {

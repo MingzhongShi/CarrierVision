@@ -610,12 +610,22 @@ private slots:
         QVERIFY(makeImage(local + "/2026-11-04/f.png"));
         { QFile other(nas + "/2026-11-04/f.png"); QVERIFY(other.open(QIODevice::WriteOnly)); other.write("x"); }
 
+        // 客户端上传自带子目录：日期目录落在 <图像目录>/images/ 下，按相同相对路径搬到 NAS
+        QVERIFY(QDir().mkpath(local + "/images/" + oldDay));
+        QVERIFY(QDir().mkpath(local + "/images/" + keptDay));
+        QVERIFY(makeImage(local + "/images/" + oldDay + "/g.png"));
+        QVERIFY(makeImage(local + "/images/" + keptDay + "/h.png"));
+
         const auto result = ArchiveMaintenance::moveExpiredDaysToNas(local, nas, today.addDays(-19), today.addDays(-90));
-        QCOMPARE(result.files, 3);
+        QVERIFY(QFile::exists(nas + "/images/" + oldDay + "/g.png"));
+        QVERIFY(!QFileInfo::exists(local + "/images/" + oldDay));
+        QVERIFY(QFile::exists(local + "/images/" + keptDay + "/h.png"));
+        QVERIFY(!QFileInfo::exists(nas + "/images/" + keptDay));
+        QCOMPARE(result.files, 4);
         QCOMPARE(result.conflicts, 1);
         QCOMPARE(result.failed, 0);
         QVERIFY(!result.ok);
-        QCOMPARE(result.days, 2);
+        QCOMPARE(result.days, 3);
         QVERIFY(QFile::exists(nas + "/" + oldDay + "/a.png"));
         QVERIFY(QFile::exists(nas + "/" + oldDay + "/cam1/b.png"));
         QVERIFY(!QFileInfo::exists(local + "/" + oldDay));

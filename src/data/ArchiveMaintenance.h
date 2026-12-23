@@ -50,7 +50,7 @@ ImagePathMigration migrateImagePathsToRelative(QSqlDatabase db, const QString &i
                                                const std::atomic_bool *stop = nullptr,
                                                int batchRows = 5000, int pauseMs = 20);
 
-// NAS 归档：本地图像目录下早于 moveBefore 的 yyyy-MM-dd 日期目录，从最早的日期开始逐个文件移动到
+// NAS 归档：本地图像目录下（含向下两层子目录中，如客户端上传自带的 images/yyyy-MM-dd）早于 moveBefore 的 yyyy-MM-dd 日期目录，从最早的日期开始逐个文件移动到
 // nasRoot 下同名的日期目录（保持相对路径不变，record.image_path 无需改写）。
 // 每个文件先复制为 <目标>.cvpart、核对大小后改名，再删除本地文件；NAS 上已有同名同大小的文件视为
 // 上次已复制完成，直接删除本地文件；同名但大小不同时不覆盖、保留本地文件。只删除已清空的本地日期目录。
